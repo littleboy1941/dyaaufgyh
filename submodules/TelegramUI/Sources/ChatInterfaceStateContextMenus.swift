@@ -2078,6 +2078,8 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
 
             if !isCopyProtected, !chatPresentationInterfaceState.myCopyProtectionEnabled, !message.isSelfExpiring,
                activeTranslateToLang == nil, richMessageMarkdown == nil,
+               !controllerInteraction.summarizedMessageIds.contains(message.id),
+               !message.attributes.contains(where: { $0 is RestrictedContentMessageAttribute }),
                let item = messageNode?.item, item.message.id == message.id,
                case .generic = item.content.firstMessageAttributes.contentTypeHint,
                item.content.firstMessageAttributes.ayuFilterPlaceholder == nil,

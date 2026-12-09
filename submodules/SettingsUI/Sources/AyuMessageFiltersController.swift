@@ -10,12 +10,16 @@ import PresentationDataUtils
 private struct AyuMessageFiltersArguments {
     let updateSharedInChats: (Bool) -> Void
     let editRule: (AyuMessageFilterRule?) -> Void
+    let updateSharedRuleExclusion: (UUID, Bool) -> Void
 }
 
 private enum AyuMessageFiltersEntry: ItemListNodeEntry {
     case sharedInChats(Bool)
     case addRule(isChatSpecific: Bool)
     case rule(Int, AyuMessageFilterRule)
+    case exclusionsHeader
+    case sharedRuleExclusion(Int, AyuMessageFilterRule, Bool)
+    case exclusionsInfo
 
     var section: ItemListSectionId {
         switch self {
@@ -23,6 +27,8 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
             return 0
         case .addRule, .rule:
             return 1
+        case .exclusionsHeader, .sharedRuleExclusion, .exclusionsInfo:
+            return 2
         }
     }
 
@@ -34,21 +40,30 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
             return "addRule"
         case let .rule(_, rule):
             return rule.id
+        case .exclusionsHeader:
+            return "exclusionsHeader"
+        case let .sharedRuleExclusion(_, rule, _):
+            return "sharedRuleExclusion-\(rule.id)"
+        case .exclusionsInfo:
+            return "exclusionsInfo"
         }
     }
 
     private var order: Int {
         switch self {
-        case .sharedInChats:
+        case .sharedInChats, .addRule, .exclusionsHeader:
             return 0
-        case .addRule:
-            return 1
-        case let .rule(index, _):
-            return index + 2
+        case let .rule(index, _), let .sharedRuleExclusion(index, _, _):
+            return index + 1
+        case .exclusionsInfo:
+            return Int.max
         }
     }
 
     static func < (lhs: Self, rhs: Self) -> Bool {
+        if lhs.section != rhs.section {
+            return lhs.section < rhs.section
+        }
         return lhs.order < rhs.order
     }
 
@@ -72,6 +87,14 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
             return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: rule.text, label: label, sectionId: self.section, style: .blocks, action: {
                 arguments.editRule(rule)
             })
+        case .exclusionsHeader:
+            return ItemListSectionHeaderItem(presentationData: presentationData, text: "Исключения для общих фильтров", sectionId: self.section)
+        case let .sharedRuleExclusion(_, rule, isExcluded):
+            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: rule.text, text: rule.enabled ? nil : "Фильтр выключен", value: isExcluded, sectionId: self.section, style: .blocks, updated: { value in
+                arguments.updateSharedRuleExclusion(rule.id, value)
+            })
+        case .exclusionsInfo:
+            return ItemListTextItem(presentationData: presentationData, text: .plain("Отмеченные общие фильтры пропускаются в этом чате."), sectionId: self.section)
         }
     }
 }
@@ -86,6 +109,25 @@ public func ayuMessageFiltersController(context: AccountContext, peerId: Int64? 
         }.start()
     }, editRule: { rule in
         push(ayuMessageFilterEditorController(context: context, peerId: peerId, rule: rule))
+    }, updateSharedRuleExclusion: { ruleId, isExcluded in
+        guard let peerId else {
+            return
+        }
+        let exclusion = AyuMessageFilterExclusion(filterId: ruleId, peerId: peerId)
+        let _ = context.engine.ayuUpdateMessageFilters { filters in
+            guard filters.rules.contains(where: { $0.id == ruleId && $0.peerId == nil }) else {
+                return filters
+            }
+            var filters = filters
+            if isExcluded {
+                if !filters.exclusions.contains(exclusion) {
+                    filters.exclusions.append(exclusion)
+                }
+            } else {
+                filters.exclusions.removeAll { $0 == exclusion }
+            }
+            return filters
+        }.start()
     })
 
     let signal = combineLatest(
@@ -104,6 +146,15 @@ public func ayuMessageFiltersController(context: AccountContext, peerId: Int64? 
         entries.append(.addRule(isChatSpecific: peerId != nil))
         let rules = filters.rules.filter { $0.peerId == peerId }
         entries += rules.enumerated().map { .rule($0.offset, $0.element) }
+        if let peerId {
+            let sharedRules = filters.rules.filter { $0.peerId == nil }
+            if !sharedRules.isEmpty {
+                let excludedRuleIds = Set(filters.exclusions.lazy.filter { $0.peerId == peerId }.map { $0.filterId })
+                entries.append(.exclusionsHeader)
+                entries += sharedRules.enumerated().map { .sharedRuleExclusion($0.offset, $0.element, excludedRuleIds.contains($0.element.id)) }
+                entries.append(.exclusionsInfo)
+            }
+        }
         let listState = ItemListNodeState(presentationData: presentation, entries: entries, style: .blocks, animateChanges: true)
         return (controllerState, (listState, arguments))
     }
