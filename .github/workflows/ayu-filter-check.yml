@@ -5,7 +5,7 @@ on:
     branches: [goldagram/filters-13.5]
     paths:
       - .github/workflows/ayu-filter-check.yml
-      - submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift
+      - submodules/**/*.swift
       - tools/ayu-message-filter-check/**
 
 permissions:
@@ -18,10 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: |
-            submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift
-            tools/ayu-message-filter-check/main.swift
-          sparse-checkout-cone-mode: false
+          fetch-depth: 2
+      - name: Parse changed Swift sources
+        shell: bash
+        run: |
+          mapfile -t sources < <(git diff --name-only --diff-filter=AM HEAD^ HEAD -- 'submodules/*.swift')
+          if (( ${#sources[@]} )); then
+            swiftc -frontend -parse "${sources[@]}"
+          fi
       - name: Compile and run filter checks
         run: |
           swiftc -warnings-as-errors submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift tools/ayu-message-filter-check/main.swift -o "$RUNNER_TEMP/ayu-message-filter-check"

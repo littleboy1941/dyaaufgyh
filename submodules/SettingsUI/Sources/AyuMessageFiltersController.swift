@@ -1,0 +1,255 @@
+import Foundation
+import Display
+import SwiftSignalKit
+import TelegramPresentationData
+import ItemListUI
+import AccountContext
+import TelegramCore
+import PresentationDataUtils
+
+private struct AyuMessageFiltersArguments {
+    let updateSharedInChats: (Bool) -> Void
+    let editRule: (AyuMessageFilterRule?) -> Void
+}
+
+private enum AyuMessageFiltersEntry: ItemListNodeEntry {
+    case sharedInChats(Bool)
+    case addRule
+    case rule(Int, AyuMessageFilterRule)
+
+    var section: ItemListSectionId {
+        switch self {
+        case .sharedInChats:
+            return 0
+        case .addRule, .rule:
+            return 1
+        }
+    }
+
+    var stableId: AnyHashable {
+        switch self {
+        case .sharedInChats:
+            return "sharedInChats"
+        case .addRule:
+            return "addRule"
+        case let .rule(_, rule):
+            return rule.id
+        }
+    }
+
+    private var order: Int {
+        switch self {
+        case .sharedInChats:
+            return 0
+        case .addRule:
+            return 1
+        case let .rule(index, _):
+            return index + 2
+        }
+    }
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        return lhs.order < rhs.order
+    }
+
+    func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
+        let arguments = arguments as! AyuMessageFiltersArguments
+        switch self {
+        case let .sharedInChats(value):
+            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "Общие фильтры в чатах", value: value, sectionId: self.section, style: .blocks, updated: arguments.updateSharedInChats)
+        case .addRule:
+            return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: "Добавить общий фильтр", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
+                arguments.editRule(nil)
+            })
+        case let .rule(_, rule):
+            let label: String
+            if !rule.enabled {
+                label = "Выключен"
+            } else {
+                label = rule.reversed ? "Только совпадения" : ""
+            }
+            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: rule.text, label: label, sectionId: self.section, style: .blocks, action: {
+                arguments.editRule(rule)
+            })
+        }
+    }
+}
+
+func ayuMessageFiltersController(context: AccountContext) -> ViewController {
+    var push: (ViewController) -> Void = { _ in }
+    let arguments = AyuMessageFiltersArguments(updateSharedInChats: { value in
+        let _ = context.engine.ayuUpdateMessageFilters { filters in
+            var filters = filters
+            filters.enableSharedInChats = value
+            return filters
+        }.start()
+    }, editRule: { rule in
+        push(ayuMessageFilterEditorController(context: context, rule: rule))
+    })
+
+    let signal = combineLatest(
+        queue: .mainQueue(),
+        context.sharedContext.presentationData,
+        context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.AyuFilters())
+    )
+    |> map { presentationData, filters -> (ItemListControllerState, (ItemListNodeState, Any)) in
+        let presentation = ItemListPresentationData(presentationData)
+        let controllerState = ItemListControllerState(presentationData: presentation, title: .text("Фильтры сообщений"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
+        var entries: [AyuMessageFiltersEntry] = [.sharedInChats(filters.enableSharedInChats), .addRule]
+        entries += filters.rules.filter { $0.peerId == nil }.enumerated().map { .rule($0.offset, $0.element) }
+        let listState = ItemListNodeState(presentationData: presentation, entries: entries, style: .blocks, animateChanges: true)
+        return (controllerState, (listState, arguments))
+    }
+
+    let controller = ItemListController(context: context, state: signal)
+    push = { [weak controller] child in
+        controller?.push(child)
+    }
+    return controller
+}
+
+private struct AyuMessageFilterEditorArguments {
+    let update: ((inout AyuMessageFilterRule) -> Void) -> Void
+    let save: () -> Void
+    let requestRemoval: () -> Void
+}
+
+private enum AyuMessageFilterEditorEntry: ItemListNodeEntry {
+    case text(String)
+    case enabled(Bool)
+    case caseInsensitive(Bool)
+    case reversed(Bool)
+    case remove
+
+    var section: ItemListSectionId {
+        switch self {
+        case .text:
+            return 0
+        case .enabled, .caseInsensitive, .reversed:
+            return 1
+        case .remove:
+            return 2
+        }
+    }
+
+    var stableId: Int32 {
+        switch self {
+        case .text:
+            return 0
+        case .enabled:
+            return 1
+        case .caseInsensitive:
+            return 2
+        case .reversed:
+            return 3
+        case .remove:
+            return 4
+        }
+    }
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        return lhs.stableId < rhs.stableId
+    }
+
+    func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
+        let arguments = arguments as! AyuMessageFilterEditorArguments
+        switch self {
+        case let .text(value):
+            return ItemListSingleLineInputItem(presentationData: presentationData, systemStyle: .glass, title: NSAttributedString(), text: value, placeholder: "Слово или фраза", type: .regular(capitalization: false, autocorrection: false), returnKeyType: .done, sectionId: self.section, textUpdated: { value in
+                arguments.update { $0.text = value }
+            }, action: arguments.save)
+        case let .enabled(value):
+            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "Фильтр включён", value: value, sectionId: self.section, style: .blocks, updated: { value in
+                arguments.update { $0.enabled = value }
+            })
+        case let .caseInsensitive(value):
+            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "Не учитывать регистр", value: value, sectionId: self.section, style: .blocks, updated: { value in
+                arguments.update { $0.caseInsensitive = value }
+            })
+        case let .reversed(value):
+            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "Показывать только совпадения", value: value, sectionId: self.section, style: .blocks, updated: { value in
+                arguments.update { $0.reversed = value }
+            })
+        case .remove:
+            return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: "Удалить фильтр", kind: .destructive, alignment: .natural, sectionId: self.section, style: .blocks, action: arguments.requestRemoval)
+        }
+    }
+}
+
+private func ayuMessageFilterEditorController(context: AccountContext, rule: AyuMessageFilterRule?) -> ViewController {
+    var draft = rule ?? AyuMessageFilterRule(text: "")
+    let draftPromise = ValuePromise(draft, ignoreRepeated: true)
+    var close: () -> Void = {}
+    var requestRemoval: () -> Void = {}
+    var committing = false
+
+    func commit(_ update: @escaping (AyuMessageFilters) -> AyuMessageFilters) {
+        guard !committing else {
+            return
+        }
+        committing = true
+        let _ = (context.engine.ayuUpdateMessageFilters(update) |> deliverOnMainQueue).start(completed: {
+            close()
+        })
+    }
+
+    let arguments = AyuMessageFilterEditorArguments(update: { update in
+        update(&draft)
+        draftPromise.set(draft)
+    }, save: {
+        var result = draft
+        result.text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !result.text.isEmpty else {
+            return
+        }
+        let updatedRule = result
+        commit { filters in
+            var filters = filters
+            if let index = filters.rules.firstIndex(where: { $0.id == updatedRule.id }) {
+                filters.rules[index] = updatedRule
+            } else if rule == nil {
+                filters.rules.append(updatedRule)
+            }
+            return filters
+        }
+    }, requestRemoval: {
+        requestRemoval()
+    })
+
+    let signal = combineLatest(queue: .mainQueue(), context.sharedContext.presentationData, draftPromise.get())
+    |> map { presentationData, draft -> (ItemListControllerState, (ItemListNodeState, Any)) in
+        let presentation = ItemListPresentationData(presentationData)
+        let save = ItemListNavigationButton(content: .text(presentationData.strings.Common_Done), style: .bold, enabled: !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, action: arguments.save)
+        let title = rule == nil ? "Новый фильтр" : "Фильтр"
+        let controllerState = ItemListControllerState(presentationData: presentation, title: .text(title), leftNavigationButton: nil, rightNavigationButton: save, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
+        var entries: [AyuMessageFilterEditorEntry] = [.text(draft.text), .enabled(draft.enabled), .caseInsensitive(draft.caseInsensitive), .reversed(draft.reversed)]
+        if rule != nil {
+            entries.append(.remove)
+        }
+        let listState = ItemListNodeState(presentationData: presentation, entries: entries, style: .blocks, animateChanges: false)
+        return (controllerState, (listState, arguments))
+    }
+
+    let controller = ItemListController(context: context, state: signal)
+    close = { [weak controller] in
+        controller?.dismiss()
+    }
+    requestRemoval = { [weak controller] in
+        guard let rule else {
+            return
+        }
+        let strings = context.sharedContext.currentPresentationData.with { $0 }.strings
+        controller?.present(textAlertController(context: context, title: nil, text: "Удалить этот фильтр?", actions: [
+            TextAlertAction(type: .genericAction, title: strings.Common_Cancel, action: {}),
+            TextAlertAction(type: .destructiveAction, title: strings.Common_Delete, action: {
+                commit { filters in
+                    var filters = filters
+                    filters.rules.removeAll { $0.id == rule.id }
+                    filters.exclusions.removeAll { $0.filterId == rule.id }
+                    return filters
+                }
+            })
+        ]), in: .window(.root))
+    }
+    return controller
+}

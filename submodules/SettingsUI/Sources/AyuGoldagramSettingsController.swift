@@ -11,6 +11,7 @@ private enum AyuGoldagramSetting: Int32 {
     case tvStatic
     case blobTrack
     case saveEditHistory
+    case messageFilters
 
     var title: String {
         switch self {
@@ -20,6 +21,8 @@ private enum AyuGoldagramSetting: Int32 {
             return "Блоб-трекинг (основная камера)"
         case .saveEditHistory:
             return "Сохранять историю правок"
+        case .messageFilters:
+            return "Фильтры сообщений"
         }
     }
 
@@ -29,10 +32,15 @@ private enum AyuGoldagramSetting: Int32 {
             return AyuRoundEffects.tvStaticKey
         case .blobTrack:
             return AyuRoundEffects.blobTrackKey
-        case .saveEditHistory:
+        case .saveEditHistory, .messageFilters:
             return nil
         }
     }
+}
+
+private struct AyuGoldagramSettingsArguments {
+    let update: (AyuGoldagramSetting, Bool) -> Void
+    let openFilters: () -> Void
 }
 
 private struct AyuGoldagramSettingEntry: ItemListNodeEntry {
@@ -40,7 +48,11 @@ private struct AyuGoldagramSettingEntry: ItemListNodeEntry {
     let value: Bool
 
     var section: ItemListSectionId {
-        return self.setting == .saveEditHistory ? 1 : 0
+        switch self.setting {
+        case .tvStatic, .blobTrack: return 0
+        case .saveEditHistory: return 1
+        case .messageFilters: return 2
+        }
     }
 
     var stableId: Int32 {
@@ -52,9 +64,12 @@ private struct AyuGoldagramSettingEntry: ItemListNodeEntry {
     }
 
     func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
-        let update = arguments as! ((AyuGoldagramSetting, Bool) -> Void)
+        let arguments = arguments as! AyuGoldagramSettingsArguments
+        if self.setting == .messageFilters {
+            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: self.setting.title, label: "", sectionId: self.section, style: .blocks, action: arguments.openFilters)
+        }
         return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: self.setting.title, value: self.value, sectionId: self.section, style: .blocks, updated: { value in
-            update(self.setting, value)
+            arguments.update(self.setting, value)
         })
     }
 }
@@ -67,18 +82,21 @@ public func ayuGoldagramSettingsController(context: AccountContext) -> ViewContr
         ]
     }
     let roundEntriesPromise = ValuePromise(roundEntries(), ignoreRepeated: true)
-    let update: (AyuGoldagramSetting, Bool) -> Void = { setting, value in
+    var openFilters: () -> Void = {}
+    let arguments = AyuGoldagramSettingsArguments(update: { setting, value in
         if let key = setting.roundEffectKey {
             UserDefaults.standard.set(value, forKey: key)
             roundEntriesPromise.set(roundEntries())
-        } else {
+        } else if setting == .saveEditHistory {
             let _ = context.engine.ayuUpdateSettings { settings in
                 var settings = settings
                 settings.saveEditHistory = value
                 return settings
             }.start()
         }
-    }
+    }, openFilters: {
+        openFilters()
+    })
     let signal = combineLatest(
         queue: .mainQueue(),
         context.sharedContext.presentationData,
@@ -88,9 +106,16 @@ public func ayuGoldagramSettingsController(context: AccountContext) -> ViewContr
     |> map { presentationData, roundEntries, settings -> (ItemListControllerState, (ItemListNodeState, Any)) in
         let presentation = ItemListPresentationData(presentationData)
         let controllerState = ItemListControllerState(presentationData: presentation, title: .text("Goldagram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
-        let entries = roundEntries + [AyuGoldagramSettingEntry(setting: .saveEditHistory, value: settings.saveEditHistory)]
+        let entries = roundEntries + [
+            AyuGoldagramSettingEntry(setting: .saveEditHistory, value: settings.saveEditHistory),
+            AyuGoldagramSettingEntry(setting: .messageFilters, value: false)
+        ]
         let listState = ItemListNodeState(presentationData: presentation, entries: entries, style: .blocks, animateChanges: true)
-        return (controllerState, (listState, update))
+        return (controllerState, (listState, arguments))
     }
-    return ItemListController(context: context, state: signal)
+    let controller = ItemListController(context: context, state: signal)
+    openFilters = { [weak controller] in
+        controller?.push(ayuMessageFiltersController(context: context))
+    }
+    return controller
 }

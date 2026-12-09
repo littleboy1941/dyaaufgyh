@@ -101,6 +101,17 @@ public final class ChatMessageAccessibilityData {
     public let links: [ChatMessageAccessibilityLink]
     
     public init(item: ChatMessageItem, isSelected: Bool?) {
+        if let placeholder = item.content.firstMessageAttributes.ayuFilterPlaceholder {
+            self.label = placeholder
+            self.value = nil
+            self.hint = nil
+            self.traits = isSelected == true ? [.staticText, .selected] : .staticText
+            self.customActions = nil
+            self.singleUrl = nil
+            self.singleUrlConcealed = false
+            self.links = []
+            return
+        }
         var hint: String?
         var traits: UIAccessibilityTraits = []
         var singleUrl: String?

@@ -3763,7 +3763,7 @@ private func ayuGoldagramSearchableItems() -> [SettingsSearchableItem] {
         ("goldagram/blob-tracking", "Блоб-трекинг (основная камера)", ["эффекты кружков", "кружки", "кружок", "задняя камера", "blob tracking"], ["Goldagram"]),
         ("goldagram/edit-history", "Сохранять историю правок", ["история правок", "история изменений", "edit history"], ["Goldagram"])
     ]
-    return items.map { item in
+    let goldagramItems = items.map { item in
         return SettingsSearchableItem(
             id: item.id,
             title: item.title,
@@ -3775,6 +3775,18 @@ private func ayuGoldagramSearchableItems() -> [SettingsSearchableItem] {
             }
         )
     }
+    return goldagramItems + [
+        SettingsSearchableItem(
+            id: "goldagram/message-filters",
+            title: "Фильтры сообщений",
+            alternate: ["фильтр сообщений", "фильтрация", "message filters"],
+            icon: .appearance,
+            breadcrumbs: ["Goldagram"],
+            present: { context, _, present in
+                present(.push, ayuMessageFiltersController(context: context))
+            }
+        )
+    ]
 }
 
 private func energySavingSearchableItems(context: AccountContext) -> [SettingsSearchableItem] {

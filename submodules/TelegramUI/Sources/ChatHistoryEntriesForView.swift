@@ -88,7 +88,8 @@ func chatHistoryEntriesForView(
     adMessage: Message?,
     dynamicAdMessages: [Message],
     isMusicPlaylist: Bool,
-    pinToTopStableId: EngineMessage.StableId?
+    pinToTopStableId: EngineMessage.StableId?,
+    ayuMessageFilters: AyuMessageFilters?
 ) -> ([ChatHistoryEntry], ChatHistoryEntriesForViewState) {
     var currentState = currentState
     
@@ -328,7 +329,24 @@ func chatHistoryEntriesForView(
                     isCentered = link.isCentered
                 }
                 
-                entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)))
+                var attributes = ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)
+                // Hide only the body. The list still needs the full row and message index for pagination.
+                if let ayuMessageFilters, case let .peer(peerId) = location,
+                   message.id.peerId == peerId, message.id.namespace == Namespaces.Message.Cloud,
+                   message.flags.contains(.Incoming), message.media.isEmpty, !message.text.isEmpty,
+                   !message.hasMediaViewTimer, case .generic = contentTypeHint, attributes.updatingMedia == nil,
+                   !message.attributes.contains(where: { $0 is EphemeralMessageAttribute || $0 is ReplyMarkupMessageAttribute || $0 is AyuDeletedMessageAttribute }) {
+                    let isBroadcastChannel: Bool
+                    if let channel = (chatPeer ?? message.peers[peerId]) as? TelegramChannel, case .broadcast = channel.info {
+                        isBroadcastChannel = true
+                    } else {
+                        isBroadcastChannel = false
+                    }
+                    if ayuMessageFilters.shouldHide(text: message.text, peerId: peerId.toInt64(), isBroadcastChannel: isBroadcastChannel) {
+                        attributes.ayuFilterPlaceholder = "Сообщение скрыто фильтром"
+                    }
+                }
+                entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, attributes))
             }
         } else {
             let selection: ChatHistoryMessageSelection

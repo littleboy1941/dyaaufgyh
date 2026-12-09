@@ -386,7 +386,9 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 
                 var isSummaryApplied = false
                 var isTranslating = false
-                if let invoice {
+                if let placeholder = item.attributes.ayuFilterPlaceholder {
+                    rawText = placeholder
+                } else if let invoice {
                     rawText = invoice.description
                 } else if let story {
                     rawText = story.text
@@ -1158,6 +1160,9 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
     }
 
     override public func tapActionAtPoint(_ point: CGPoint, gesture: TapLongTapOrDoubleTapGesture, isEstimating: Bool) -> ChatMessageBubbleContentTapAction {
+        if self.item?.attributes.ayuFilterPlaceholder != nil {
+            return ChatMessageBubbleContentTapAction(content: .none)
+        }
         if case .tap = gesture {
         } else {
             if let item = self.item, let subject = item.associatedData.subject, case .messageOptions = subject {
@@ -1671,7 +1676,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
 
     override public func updateIsExtractedToContextPreview(_ value: Bool) {
         if value {
-            if self.textSelectionNode == nil, let item = self.item, let rootNode = item.controllerInteraction.chatControllerNode() {
+            if self.textSelectionNode == nil, let item = self.item, item.attributes.ayuFilterPlaceholder == nil, let rootNode = item.controllerInteraction.chatControllerNode() {
                 let selectionColor: UIColor
                 let knobColor: UIColor
                 if item.message.effectivelyIncoming(item.context.account.peerId) {
