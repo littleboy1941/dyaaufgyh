@@ -74,3 +74,66 @@ let outcome = text.withUnsafeBufferPointer { AyuRegexFind(compiled, $0.baseAddre
 AyuRegexDestroy(compiled)
 require(outcome == Int32(AYU_REGEX_ERROR), "exhausted native budget returns an error")
 print("Ayu message filters: all 29 checks passed.")
+
+func androidRule(_ id: String, _ pattern: String, dialogId: Any = NSNull()) -> [String: Any] {
+    return ["id": id, "dialogId": dialogId, "text": pattern, "enabled": true, "caseInsensitive": true, "reversed": false]
+}
+
+let importedId = "A15BFB32-4F6A-48A5-80A3-7760B017AFEF"
+let conflictedId = "E1C950C1-07EC-4359-A3CC-529B0DC39727"
+let rawPattern = " e\u{301}.* "
+var missingScope = androidRule("402E6E0E-FC91-47BA-8466-12E07D8F549B", "missing scope")
+missingScope.removeValue(forKey: "dialogId")
+let importedRule = androidRule(importedId, rawPattern)
+let fixture: [String: Any] = [
+    "version": 2,
+    "filters": [
+        importedRule,
+        importedRule,
+        androidRule(importedId, "chat rule", dialogId: -1636445956),
+        androidRule(conflictedId, "first"),
+        androidRule(conflictedId, "second"),
+        androidRule("58501FBC-C69E-4BC0-A2B5-E27E9CCEAA0B", "<button>"),
+        androidRule("0FD18B2A-B9D6-46F2-9604-D924ED8A2E3F", "["),
+        missingScope,
+        NSNull()
+    ],
+    "exclusions": [["filterId": importedId, "dialogId": 1636445956]],
+    "removeFiltersById": [shared.id.uuidString],
+    "removeExclusions": [["filterId": shared.id.uuidString, "dialogId": chatId]]
+]
+let androidData = try JSONSerialization.data(withJSONObject: fixture)
+let androidImport = try AyuAndroidFilterImport(data: androidData)
+let preview = androidImport.preview(against: filters)
+require(preview.additions.count == 1, "only the valid shared Android rule is proposed")
+require(preview.additions.first?.isRegex == true, "Android v2 text is a regex")
+require(preview.additions.first?.text.utf16.elementsEqual(rawPattern.utf16) == true, "import preserves significant spaces and UTF-16")
+require(preview.duplicateCount == 1 && preview.conflictCount == 2, "duplicates and conflicting shared rows are counted")
+require(preview.invalidCount == 4 && preview.chatRuleCount == 1, "malformed, special, and chat rules are reported")
+require(preview.exclusionCount == 1 && preview.removalCount == 2, "non-applied Android records are counted")
+let merged = AyuAndroidFilterImport.applying(preview, to: filters)
+require(Array(merged.rules.dropLast()) == filters.rules, "import appends without deleting or replacing existing rules")
+require(merged.exclusions == filters.exclusions && merged.enableSharedInChats == filters.enableSharedInChats, "import leaves exemptions and account settings intact")
+require(androidImport.preview(against: merged).additions.isEmpty && androidImport.preview(against: merged).duplicateCount == 2, "repeated import reports the existing identical rule")
+require(AyuAndroidFilterImport.applying(preview, to: merged) == merged, "confirming the same preview is idempotent")
+var changedAfterPreview = filters
+let localCollision = AyuMessageFilterRule(id: UUID(uuidString: importedId)!, peerId: chatId, text: "new local rule")
+changedAfterPreview.rules.append(localCollision)
+require(androidImport.preview(against: changedAfterPreview).conflictCount == 3, "a known rule in any scope reserves its UUID")
+require(AyuAndroidFilterImport.applying(preview, to: changedAfterPreview) == changedAfterPreview, "a UUID created after preview is preserved")
+
+func expectImportError(_ expected: AyuAndroidFilterImport.Error, _ data: Data, _ name: String) {
+    do {
+        _ = try AyuAndroidFilterImport(data: data)
+        fatalError("Filter check failed: \(name)")
+    } catch {
+        require(error as? AyuAndroidFilterImport.Error == expected, name)
+    }
+}
+
+expectImportError(.unsupportedVersion, Data(#"{"version":3,"filters":[]}"#.utf8), "unknown file version is rejected")
+expectImportError(.invalidFormat, Data(#"{"version":2,"filters":{}}"#.utf8), "filter list must be an array")
+expectImportError(.fileTooLarge, Data(count: AyuAndroidFilterImport.maximumFileSize + 1), "import rejects excess file bytes")
+let oversizedList = try JSONSerialization.data(withJSONObject: ["version": 2, "filters": Array(repeating: NSNull(), count: 1001)])
+expectImportError(.tooManyRules, oversizedList, "import rejects excessive rows before compiling patterns")
+print("Android filter import: all 16 checks passed.")

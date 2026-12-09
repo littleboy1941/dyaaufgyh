@@ -28,7 +28,8 @@ jobs:
         shell: bash
         run: |
           if ! git diff --quiet HEAD^ HEAD -- submodules/AyuRegex submodules/TelegramCore/BUILD \
-            submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift tools/ayu-message-filter-check \
+            submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift \
+            submodules/TelegramCore/Sources/Settings/AyuAndroidFilterImport.swift tools/ayu-message-filter-check \
             .github/workflows/ayu-filter-check.yml; then
             echo 'regex_changed=true' >> "$GITHUB_OUTPUT"
           fi
@@ -57,7 +58,8 @@ jobs:
           cc -std=c11 -O2 -Wall -Wextra -Werror -I "$regex_module" "${icu_cflags[@]}" \
             -c submodules/AyuRegex/Sources/AyuRegex.c -o "$RUNNER_TEMP/AyuRegex.o"
           swiftc -warnings-as-errors -I "$regex_module" "$RUNNER_TEMP/AyuRegex.o" "${icu_libs[@]}" \
-            submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift tools/ayu-message-filter-check/main.swift \
+            submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift \
+            submodules/TelegramCore/Sources/Settings/AyuAndroidFilterImport.swift tools/ayu-message-filter-check/main.swift \
             -o "$RUNNER_TEMP/ayu-message-filter-check"
           "$RUNNER_TEMP/ayu-message-filter-check"
 
@@ -84,4 +86,4 @@ jobs:
           python3 build-system/Make/ICUImportCheck.py "$RUNNER_TEMP/libAyuRegex.dylib"
           xcrun --sdk iphoneos swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -I "$regex_module" \
             -warnings-as-errors -typecheck submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift \
-            tools/ayu-message-filter-check/main.swift
+            submodules/TelegramCore/Sources/Settings/AyuAndroidFilterImport.swift tools/ayu-message-filter-check/main.swift
