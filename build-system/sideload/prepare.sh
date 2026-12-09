@@ -47,6 +47,25 @@ EOF
 PLIST="$(mktemp)"
 security cms -D -i "$SRC/profiles/Telegram.mobileprovision" > "$PLIST"
 sed -i '' "s/$OFFICIAL_BUNDLE_ID/$BUNDLE_ID/g" "$PLIST"
+# Bazel checks dates even on the staging profile that SideStore replaces.
+# Use one date range per month so the generated profile metadata is stable.
+python3 - "$PLIST" <<'EOF'
+import datetime
+import pathlib
+import plistlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+profile = plistlib.loads(path.read_bytes())
+month = datetime.datetime.now(datetime.timezone.utc).replace(
+    day=1, hour=0, minute=0, second=0, microsecond=0, tzinfo=None
+)
+validity = datetime.timedelta(days=180)
+profile["CreationDate"] = month
+profile["ExpirationDate"] = month + validity
+profile["TimeToLive"] = validity.days
+path.write_bytes(plistlib.dumps(profile, sort_keys=False))
+EOF
 # Make.py requires aps-environment in the main profile; SideStore drops
 # entitlements a free Apple ID can't have when it re-signs.
 plutil -remove DER-Encoded-Profile "$PLIST" 2>/dev/null || true
