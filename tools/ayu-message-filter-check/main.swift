@@ -1,5 +1,5 @@
 import Foundation
-import AyuRegex
+internal import AyuRegex
 
 func require(_ condition: @autoclosure () -> Bool, _ name: String) {
     guard condition() else {
