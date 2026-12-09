@@ -16,7 +16,7 @@ on:
 
 concurrency:
   group: build-goldagram-13-5-camera
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
