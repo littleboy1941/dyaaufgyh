@@ -89,7 +89,7 @@ func chatHistoryEntriesForView(
     dynamicAdMessages: [Message],
     isMusicPlaylist: Bool,
     pinToTopStableId: EngineMessage.StableId?,
-    ayuMessageFilters: AyuMessageFilters?
+    ayuMessageFilters: AyuMessageFilterMatcher?
 ) -> ([ChatHistoryEntry], ChatHistoryEntriesForViewState) {
     var currentState = currentState
     
@@ -170,6 +170,7 @@ func chatHistoryEntriesForView(
     }
     
     var count = 0
+    var ayuFilterEvaluation = ayuMessageFilters.map { AyuMessageFilterEvaluation(matcher: $0) }
     loop: for entry in view.entries {
         var message = entry.message.withAppliedEphemeralReplacementMessage()
         var isRead = entry.isRead
@@ -331,7 +332,7 @@ func chatHistoryEntriesForView(
                 
                 var attributes = ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)
                 // Hide only the body. The list still needs the full row and message index for pagination.
-                if let ayuMessageFilters, case let .peer(peerId) = location,
+                if ayuFilterEvaluation != nil, case let .peer(peerId) = location,
                    message.id.peerId == peerId, message.id.namespace == Namespaces.Message.Cloud,
                    message.flags.contains(.Incoming), message.media.isEmpty, !message.text.isEmpty,
                    !message.hasMediaViewTimer, case .generic = contentTypeHint, attributes.updatingMedia == nil,
@@ -342,7 +343,7 @@ func chatHistoryEntriesForView(
                     } else {
                         isBroadcastChannel = false
                     }
-                    if ayuMessageFilters.shouldHide(text: message.text, peerId: peerId.toInt64(), isBroadcastChannel: isBroadcastChannel) {
+                    if ayuFilterEvaluation?.shouldHide(text: message.text, isBroadcastChannel: isBroadcastChannel) == true {
                         attributes.ayuFilterPlaceholder = "Сообщение скрыто фильтром"
                     }
                 }

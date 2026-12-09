@@ -17,6 +17,7 @@ swift_library(
         "-DTELEGRAM_BOT_PROFILE_WIDGET_API",
     ],
     deps = [
+        "//submodules/AyuRegex:AyuRegex",
         "//submodules/TelegramCore/SyncCore:LeanSyncCoreC",
         "//submodules/TelegramApi:TelegramApi",
         "//submodules/MtProtoKit:MtProtoKit",

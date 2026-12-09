@@ -3763,7 +3763,8 @@ private func ayuGoldagramSearchableItems() -> [SettingsSearchableItem] {
         ("goldagram/blob-tracking", "Блоб-трекинг (основная камера)", ["эффекты кружков", "кружки", "кружок", "задняя камера", "blob tracking"], ["Goldagram"]),
         ("goldagram/edit-history", "Сохранять историю правок", ["история правок", "история изменений", "edit history"], ["Goldagram"]),
         ("goldagram/message-seconds", "Показывать секунды", ["секунды у времени сообщений", "время сообщений", "message seconds"], ["Goldagram"]),
-        ("goldagram/similar-channels", "Скрыть похожие каналы", ["похожие каналы", "рекомендации каналов", "similar channels"], ["Goldagram"])
+        ("goldagram/similar-channels", "Скрыть похожие каналы", ["похожие каналы", "рекомендации каналов", "similar channels"], ["Goldagram"]),
+        ("goldagram/chat-ads", "Скрывать рекламу в чатах", ["реклама", "спонсорские сообщения", "chat ads"], ["Goldagram"])
     ]
     let goldagramItems = items.map { item in
         return SettingsSearchableItem(

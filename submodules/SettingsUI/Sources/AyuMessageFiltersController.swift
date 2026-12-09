@@ -78,13 +78,16 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
                 arguments.editRule(nil)
             })
         case let .rule(_, rule):
-            let label: String
-            if !rule.enabled {
-                label = "Выключен"
-            } else {
-                label = rule.reversed ? "Только совпадения" : ""
+            var labels: [String] = []
+            if rule.isRegex {
+                labels.append("Regex")
             }
-            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: rule.text, label: label, sectionId: self.section, style: .blocks, action: {
+            if !rule.enabled {
+                labels.append("Выключен")
+            } else if rule.reversed {
+                labels.append("Только совпадения")
+            }
+            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: rule.text, label: labels.joined(separator: " · "), sectionId: self.section, style: .blocks, action: {
                 arguments.editRule(rule)
             })
         case .exclusionsHeader:
@@ -172,8 +175,32 @@ private struct AyuMessageFilterEditorArguments {
     let requestRemoval: () -> Void
 }
 
+private struct AyuMessageFilterPattern: Equatable {
+    let text: String
+    let caseInsensitive: Bool
+
+    init?(_ rule: AyuMessageFilterRule) {
+        guard rule.isRegex, !rule.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        self.text = rule.text
+        self.caseInsensitive = rule.caseInsensitive
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        return lhs.caseInsensitive == rhs.caseInsensitive && lhs.text.utf16.elementsEqual(rhs.text.utf16)
+    }
+}
+
+private struct AyuMessageFilterValidation {
+    let pattern: AyuMessageFilterPattern
+    let isValid: Bool
+}
+
 private enum AyuMessageFilterEditorEntry: ItemListNodeEntry {
-    case text(String)
+    case text(String, isRegex: Bool)
+    case regexError
+    case regularExpression(Bool)
     case enabled(Bool)
     case caseInsensitive(Bool)
     case reversed(Bool)
@@ -181,9 +208,9 @@ private enum AyuMessageFilterEditorEntry: ItemListNodeEntry {
 
     var section: ItemListSectionId {
         switch self {
-        case .text:
+        case .text, .regexError:
             return 0
-        case .enabled, .caseInsensitive, .reversed:
+        case .regularExpression, .enabled, .caseInsensitive, .reversed:
             return 1
         case .remove:
             return 2
@@ -194,14 +221,18 @@ private enum AyuMessageFilterEditorEntry: ItemListNodeEntry {
         switch self {
         case .text:
             return 0
-        case .enabled:
+        case .regexError:
             return 1
-        case .caseInsensitive:
+        case .regularExpression:
             return 2
-        case .reversed:
+        case .enabled:
             return 3
-        case .remove:
+        case .caseInsensitive:
             return 4
+        case .reversed:
+            return 5
+        case .remove:
+            return 6
         }
     }
 
@@ -212,10 +243,16 @@ private enum AyuMessageFilterEditorEntry: ItemListNodeEntry {
     func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
         let arguments = arguments as! AyuMessageFilterEditorArguments
         switch self {
-        case let .text(value):
-            return ItemListSingleLineInputItem(presentationData: presentationData, systemStyle: .glass, title: NSAttributedString(), text: value, placeholder: "Слово или фраза", type: .regular(capitalization: false, autocorrection: false), returnKeyType: .done, sectionId: self.section, textUpdated: { value in
+        case let .text(value, isRegex):
+            return ItemListSingleLineInputItem(presentationData: presentationData, systemStyle: .glass, title: NSAttributedString(), text: value, placeholder: isRegex ? "Шаблон" : "Слово или фраза", type: .regular(capitalization: false, autocorrection: false), returnKeyType: .done, sectionId: self.section, textUpdated: { value in
                 arguments.update { $0.text = value }
             }, action: arguments.save)
+        case .regexError:
+            return ItemListActivityTextItem(displayActivity: false, presentationData: presentationData, text: "Ошибка в регулярном выражении. Проверьте синтаксис и длину.", color: .destructive, sectionId: self.section)
+        case let .regularExpression(value):
+            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "Регулярное выражение", value: value, sectionId: self.section, style: .blocks, updated: { value in
+                arguments.update { $0.isRegex = value }
+            })
         case let .enabled(value):
             return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "Фильтр включён", value: value, sectionId: self.section, style: .blocks, updated: { value in
                 arguments.update { $0.enabled = value }
@@ -239,11 +276,43 @@ public func ayuNewChatMessageFilterController(context: AccountContext, peerId: I
 }
 
 private func ayuMessageFilterEditorController(context: AccountContext, peerId: Int64?, rule: AyuMessageFilterRule?, initialText: String = "") -> ViewController {
-    var draft = rule ?? AyuMessageFilterRule(peerId: peerId, text: initialText)
-    let draftPromise = ValuePromise(draft, ignoreRepeated: true)
+    var draft = rule ?? AyuMessageFilterRule(peerId: peerId, text: initialText, isRegex: false)
+    let draftPromise = ValuePromise(draft)
     var close: () -> Void = {}
     var requestRemoval: () -> Void = {}
     var committing = false
+    var lastValidation: AyuMessageFilterValidation?
+
+    let validationQueue = Queue(name: "Goldagram.MessageFilterValidation", qos: .userInitiated)
+    let validation = draftPromise.get()
+    |> map { AyuMessageFilterPattern($0) }
+    |> distinctUntilChanged
+    |> mapToSignal { pattern -> Signal<AyuMessageFilterValidation?, NoError> in
+        guard let pattern else {
+            return .single(nil)
+        }
+        let checkedPattern = Signal<AyuMessageFilterPattern, NoError>.single(pattern)
+        |> delay(0.3, queue: validationQueue)
+        |> map { pattern -> AyuMessageFilterValidation? in
+            let isValid = AyuMessageFilterRule.isValidRegularExpression(pattern.text, caseInsensitive: pattern.caseInsensitive)
+            return AyuMessageFilterValidation(pattern: pattern, isValid: isValid)
+        }
+        return .single(nil) |> then(checkedPattern)
+    }
+
+    func validationResult(for draft: AyuMessageFilterRule) -> Bool? {
+        guard let lastValidation, lastValidation.pattern == AyuMessageFilterPattern(draft) else {
+            return nil
+        }
+        return lastValidation.isValid
+    }
+
+    func canSave(_ draft: AyuMessageFilterRule) -> Bool {
+        if draft.isRegex {
+            return validationResult(for: draft) == true
+        }
+        return !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     func commit(_ update: @escaping (AyuMessageFilters) -> AyuMessageFilters) {
         guard !committing else {
@@ -259,10 +328,12 @@ private func ayuMessageFilterEditorController(context: AccountContext, peerId: I
         update(&draft)
         draftPromise.set(draft)
     }, save: {
-        var result = draft
-        result.text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !result.text.isEmpty else {
+        guard canSave(draft) else {
             return
+        }
+        var result = draft
+        if !result.isRegex {
+            result.text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let updatedRule = result
         commit { filters in
@@ -278,10 +349,11 @@ private func ayuMessageFilterEditorController(context: AccountContext, peerId: I
         requestRemoval()
     })
 
-    let signal = combineLatest(queue: .mainQueue(), context.sharedContext.presentationData, draftPromise.get())
-    |> map { presentationData, draft -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    let signal = combineLatest(queue: .mainQueue(), context.sharedContext.presentationData, draftPromise.get(), validation)
+    |> map { presentationData, draft, validation -> (ItemListControllerState, (ItemListNodeState, Any)) in
+        lastValidation = validation
         let presentation = ItemListPresentationData(presentationData)
-        let save = ItemListNavigationButton(content: .text(presentationData.strings.Common_Done), style: .bold, enabled: !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, action: arguments.save)
+        let save = ItemListNavigationButton(content: .text(presentationData.strings.Common_Done), style: .bold, enabled: canSave(draft), action: arguments.save)
         let title: String
         if peerId == nil {
             title = rule == nil ? "Новый фильтр" : "Фильтр"
@@ -289,7 +361,11 @@ private func ayuMessageFilterEditorController(context: AccountContext, peerId: I
             title = rule == nil ? "Новый фильтр чата" : "Фильтр чата"
         }
         let controllerState = ItemListControllerState(presentationData: presentation, title: .text(title), leftNavigationButton: nil, rightNavigationButton: save, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
-        var entries: [AyuMessageFilterEditorEntry] = [.text(draft.text), .enabled(draft.enabled), .caseInsensitive(draft.caseInsensitive), .reversed(draft.reversed)]
+        var entries: [AyuMessageFilterEditorEntry] = [.text(draft.text, isRegex: draft.isRegex)]
+        if validationResult(for: draft) == false {
+            entries.append(.regexError)
+        }
+        entries += [.regularExpression(draft.isRegex), .enabled(draft.enabled), .caseInsensitive(draft.caseInsensitive), .reversed(draft.reversed)]
         if rule != nil {
             entries.append(.remove)
         }

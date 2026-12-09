@@ -1,4 +1,5 @@
 import Foundation
+import AyuRegex
 
 func require(_ condition: @autoclosure () -> Bool, _ name: String) {
     guard condition() else {
@@ -39,4 +40,37 @@ require(filters.shouldHide(text: "[ad]", peerId: chatId, isBroadcastChannel: fal
 let encoded = try JSONEncoder().encode(filters)
 let decoded = try JSONDecoder().decode(AyuMessageFilters.self, from: encoded)
 require(decoded == filters, "persistence preserves rules, options, identifiers, and exemptions")
-print("Ayu message filters: all 15 checks passed.")
+
+let legacyRule = try JSONDecoder().decode(AyuMessageFilterRule.self, from: Data("""
+{"id":"64493880-6920-4CA7-890D-E045E115AD84","text":"[ad]","reversed":false,"caseInsensitive":false,"enabled":true}
+""".utf8))
+require(!legacyRule.isRegex, "old persisted rule remains literal")
+let regexRule = AyuMessageFilterRule(text: #"^скидка \d+%$"#, isRegex: true)
+let reversedRegex = AyuMessageFilterRule(peerId: chatId, text: #"\bkeep\b"#, reversed: true, isRegex: true)
+let regularExpressionFilters = AyuMessageFilters(rules: [regexRule, reversedRegex])
+let matcher = AyuMessageFilterMatcher(filters: regularExpressionFilters, peerId: channelId)
+var evaluation = AyuMessageFilterEvaluation(matcher: matcher)
+require(evaluation.shouldHide(text: "предложение\nСКИДКА 20%\nсегодня", isBroadcastChannel: true), "regex uses multiline find and Unicode case folding")
+require(!evaluation.shouldHide(text: "СКИДКА много%", isBroadcastChannel: true), "regex enforces patterns")
+require(!evaluation.shouldHide(text: "СКИДКА 10%", isBroadcastChannel: false), "shared regex follows normal chat scope")
+require(regularExpressionFilters.shouldHide(text: "drop", peerId: chatId, isBroadcastChannel: false), "reverse regex hides a definite nonmatch")
+require(!regularExpressionFilters.shouldHide(text: "KEEP", peerId: chatId, isBroadcastChannel: false), "reverse regex keeps a match")
+require(!regularExpressionFilters.shouldHide(text: String(repeating: "a", count: Int(AYU_REGEX_MAX_TEXT_LENGTH) + 1), peerId: chatId, isBroadcastChannel: false), "reverse regex skips an over-limit subject")
+let invalid = AyuMessageFilterRule(text: "[", reversed: true, isRegex: true)
+require(!AyuMessageFilters(rules: [invalid]).shouldHide(text: "visible", peerId: channelId, isBroadcastChannel: true), "malformed reverse regex keeps the message visible")
+require(!AyuMessageFilterRule.isValidRegularExpression(#"\q"#, caseInsensitive: true), "unknown escapes fail validation")
+require(!AyuMessageFilterRule.isValidRegularExpression(String(repeating: "a", count: Int(AYU_REGEX_MAX_PATTERN_LENGTH) + 1), caseInsensitive: false), "over-limit pattern fails validation")
+let savedRegexRule = try JSONDecoder().decode(AyuMessageFilterRule.self, from: JSONEncoder().encode(regexRule))
+require(savedRegexRule == regexRule, "regex flag survives persistence")
+let composed = AyuMessageFilterRule(text: "\u{E9}", isRegex: true)
+var decomposed = composed
+decomposed.text = "e\u{301}"
+require(composed != decomposed, "distinct UTF-16 regex edits are detected")
+let pattern: [UInt16] = Array("hello".utf16)
+let text: [UInt16] = Array("well hello there".utf16)
+let compiled = pattern.withUnsafeBufferPointer { AyuRegexCompile($0.baseAddress, $0.count, false) }
+require(compiled != nil, "native regex compiles")
+let outcome = text.withUnsafeBufferPointer { AyuRegexFind(compiled, $0.baseAddress, $0.count, 0) }
+AyuRegexDestroy(compiled)
+require(outcome == Int32(AYU_REGEX_ERROR), "exhausted native budget returns an error")
+print("Ayu message filters: all 29 checks passed.")

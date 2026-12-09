@@ -6,6 +6,8 @@ on:
     paths:
       - .github/workflows/ayu-filter-check.yml
       - submodules/**/*.swift
+      - submodules/AyuRegex/**
+      - submodules/TelegramCore/BUILD
       - tools/ayu-message-filter-check/**
 
 permissions:
@@ -15,18 +17,69 @@ jobs:
   swift:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
+    outputs:
+      regex_changed: ${{ steps.parse.outputs.regex_changed }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
       - name: Parse changed Swift sources
+        id: parse
         shell: bash
         run: |
+          if ! git diff --quiet HEAD^ HEAD -- submodules/AyuRegex submodules/TelegramCore/BUILD; then
+            echo 'regex_changed=true' >> "$GITHUB_OUTPUT"
+          fi
           mapfile -t sources < <(git diff --name-only --diff-filter=AM HEAD^ HEAD -- 'submodules/*.swift')
           if (( ${#sources[@]} )); then
             swiftc -frontend -parse "${sources[@]}"
           fi
       - name: Compile and run filter checks
+        shell: bash
         run: |
-          swiftc -warnings-as-errors submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift tools/ayu-message-filter-check/main.swift -o "$RUNNER_TEMP/ayu-message-filter-check"
+          if ! pkg-config --exists icu-i18n; then
+            sudo apt-get update
+            sudo apt-get install -y libicu-dev
+          fi
+          regex_module="$RUNNER_TEMP/AyuRegex"
+          mkdir -p "$regex_module"
+          cp submodules/AyuRegex/PublicHeaders/AyuRegex.h "$regex_module/"
+          cat > "$regex_module/module.modulemap" <<'EOF'
+          module AyuRegex {
+              header "AyuRegex.h"
+              export *
+          }
+          EOF
+          read -r -a icu_cflags <<< "$(pkg-config --cflags icu-i18n)"
+          read -r -a icu_libs <<< "$(pkg-config --libs icu-i18n)"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -I "$regex_module" "${icu_cflags[@]}" \
+            -c submodules/AyuRegex/Sources/AyuRegex.c -o "$RUNNER_TEMP/AyuRegex.o"
+          swiftc -warnings-as-errors -I "$regex_module" "$RUNNER_TEMP/AyuRegex.o" "${icu_libs[@]}" \
+            submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift tools/ayu-message-filter-check/main.swift \
+            -o "$RUNNER_TEMP/ayu-message-filter-check"
           "$RUNNER_TEMP/ayu-message-filter-check"
+
+  iphoneos-regex:
+    needs: swift
+    if: needs.swift.outputs.regex_changed == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check ICU linkage and Swift import for iPhoneOS
+        shell: bash
+        run: |
+          xcode_version=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
+          export DEVELOPER_DIR="/Applications/Xcode_$xcode_version.app/Contents/Developer"
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          regex_module="$RUNNER_TEMP/AyuRegex"
+          mkdir -p "$regex_module"
+          cp submodules/AyuRegex/PublicHeaders/AyuRegex.h "$regex_module/"
+          printf '%s\n' 'module AyuRegex { header "AyuRegex.h" export * }' > "$regex_module/module.modulemap"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -isysroot "$sdk" \
+            -std=c11 -Wall -Wextra -Werror -I "$regex_module" -dynamiclib \
+            submodules/AyuRegex/Sources/AyuRegex.c -licucore -o "$RUNNER_TEMP/libAyuRegex.dylib"
+          python3 build-system/Make/ICUImportCheck.py "$RUNNER_TEMP/libAyuRegex.dylib"
+          xcrun --sdk iphoneos swiftc -target arm64-apple-ios15.0 -sdk "$sdk" -I "$regex_module" \
+            -warnings-as-errors -typecheck submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift \
+            tools/ayu-message-filter-check/main.swift

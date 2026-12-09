@@ -14,6 +14,7 @@ private enum AyuGoldagramSetting: Int32 {
     case showMessageSeconds
     case hideSimilarChannels
     case messageFilters
+    case disableAds
 
     var title: String {
         switch self {
@@ -27,6 +28,8 @@ private enum AyuGoldagramSetting: Int32 {
             return "Показывать секунды"
         case .hideSimilarChannels:
             return "Скрыть похожие каналы"
+        case .disableAds:
+            return "Скрывать рекламу в чатах"
         case .messageFilters:
             return "Фильтры сообщений"
         }
@@ -38,7 +41,7 @@ private enum AyuGoldagramSetting: Int32 {
             return AyuRoundEffects.tvStaticKey
         case .blobTrack:
             return AyuRoundEffects.blobTrackKey
-        case .saveEditHistory, .showMessageSeconds, .hideSimilarChannels, .messageFilters:
+        case .saveEditHistory, .showMessageSeconds, .hideSimilarChannels, .disableAds, .messageFilters:
             return nil
         }
     }
@@ -51,6 +54,8 @@ private enum AyuGoldagramSetting: Int32 {
             return \.showMessageSeconds
         case .hideSimilarChannels:
             return \.hideSimilarChannels
+        case .disableAds:
+            return \.disableAds
         case .tvStatic, .blobTrack, .messageFilters:
             return nil
         }
@@ -70,7 +75,7 @@ private struct AyuGoldagramSettingEntry: ItemListNodeEntry {
         switch self.setting {
         case .tvStatic, .blobTrack: return 0
         case .saveEditHistory, .showMessageSeconds, .hideSimilarChannels: return 1
-        case .messageFilters: return 2
+        case .messageFilters, .disableAds: return 2
         }
     }
 
@@ -129,7 +134,8 @@ public func ayuGoldagramSettingsController(context: AccountContext) -> ViewContr
             AyuGoldagramSettingEntry(setting: .saveEditHistory, value: settings.saveEditHistory),
             AyuGoldagramSettingEntry(setting: .showMessageSeconds, value: settings.showMessageSeconds),
             AyuGoldagramSettingEntry(setting: .hideSimilarChannels, value: settings.hideSimilarChannels),
-            AyuGoldagramSettingEntry(setting: .messageFilters, value: false)
+            AyuGoldagramSettingEntry(setting: .messageFilters, value: false),
+            AyuGoldagramSettingEntry(setting: .disableAds, value: settings.disableAds)
         ]
         let listState = ItemListNodeState(presentationData: presentation, entries: entries, style: .blocks, animateChanges: true)
         return (controllerState, (listState, arguments))

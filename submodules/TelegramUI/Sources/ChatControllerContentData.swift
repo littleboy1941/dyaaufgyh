@@ -696,7 +696,14 @@ extension ChatControllerImpl {
                 
                 let adMessage: Signal<Message?, NoError>
                 if let adMessagesContext {
-                    adMessage = adMessagesContext.state |> map { $0.messages.first }
+                    let hideSponsoredMessages = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+                    |> map { $0.disableAds }
+                    |> distinctUntilChanged
+                    adMessage = combineLatest(adMessagesContext.state, hideSponsoredMessages)
+                    |> map { state, hideSponsoredMessages in
+                        let message = state.messages.first
+                        return hideSponsoredMessages && message?.adAttribute?.messageType == .sponsored ? nil : message
+                    }
                 } else {
                     adMessage = .single(nil)
                 }
