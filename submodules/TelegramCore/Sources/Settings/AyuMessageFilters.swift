@@ -12,8 +12,9 @@ public struct AyuMessageFilterRule: Codable, Equatable, Identifiable {
     public var caseInsensitive: Bool
     public var enabled: Bool
     public var isRegex: Bool
+    public let androidSourceId: UUID?
 
-    public init(id: UUID = UUID(), peerId: Int64? = nil, text: String, reversed: Bool = false, caseInsensitive: Bool = true, enabled: Bool = true, isRegex: Bool = false) {
+    public init(id: UUID = UUID(), peerId: Int64? = nil, text: String, reversed: Bool = false, caseInsensitive: Bool = true, enabled: Bool = true, isRegex: Bool = false, androidSourceId: UUID? = nil) {
         self.id = id
         self.peerId = peerId
         self.text = text
@@ -21,10 +22,11 @@ public struct AyuMessageFilterRule: Codable, Equatable, Identifiable {
         self.caseInsensitive = caseInsensitive
         self.enabled = enabled
         self.isRegex = isRegex
+        self.androidSourceId = androidSourceId
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, peerId, text, reversed, caseInsensitive, enabled, isRegex
+        case id, peerId, text, reversed, caseInsensitive, enabled, isRegex, androidSourceId
     }
 
     public init(from decoder: Decoder) throws {
@@ -36,6 +38,7 @@ public struct AyuMessageFilterRule: Codable, Equatable, Identifiable {
         self.caseInsensitive = try container.decode(Bool.self, forKey: .caseInsensitive)
         self.enabled = try container.decode(Bool.self, forKey: .enabled)
         self.isRegex = try container.decodeIfPresent(Bool.self, forKey: .isRegex) ?? false
+        self.androidSourceId = try container.decodeIfPresent(UUID.self, forKey: .androidSourceId)
     }
 
     public static func isValidRegularExpression(_ pattern: String, caseInsensitive: Bool) -> Bool {
@@ -43,13 +46,13 @@ public struct AyuMessageFilterRule: Codable, Equatable, Identifiable {
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
-        return lhs.id == rhs.id && lhs.peerId == rhs.peerId && lhs.reversed == rhs.reversed
+        return lhs.id == rhs.id && lhs.peerId == rhs.peerId && lhs.reversed == rhs.reversed && lhs.androidSourceId == rhs.androidSourceId
             && lhs.caseInsensitive == rhs.caseInsensitive && lhs.enabled == rhs.enabled && lhs.isRegex == rhs.isRegex
             && lhs.text.utf16.elementsEqual(rhs.text.utf16)
     }
 }
 
-public struct AyuMessageFilterExclusion: Codable, Equatable {
+public struct AyuMessageFilterExclusion: Codable, Hashable {
     public let filterId: UUID
     public let peerId: Int64
 

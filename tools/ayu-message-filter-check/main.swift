@@ -145,4 +145,51 @@ let whitespaceImport = try AyuAndroidFilterImport(data: JSONSerialization.data(w
 let whitespacePreview = whitespaceImport.preview(against: filters)
 require(whitespacePreview.additions.map(\.text) == [" ", "<typewriter>"], "spaces and text resembling Android tags remain valid")
 require(whitespacePreview.removalCount == 0, "malformed removal directives do not affect valid additions")
-print("Android filter import: all 18 checks passed.")
+
+let androidChat: Int64 = -1636445956
+let androidExclusionChat: Int64 = 1636445956
+require(androidImport.chatGroups.map(\.dialogId) == [androidChat, androidExclusionChat], "negative and positive Android IDs are distinct mapping rows")
+let assignments: [Int64: Int64] = [androidChat: chatId, androidExclusionChat: otherChatId]
+let mappedPreview = androidImport.preview(against: filters, peerIdsByDialogId: assignments)
+let mappedRule = mappedPreview.additions.first(where: { $0.peerId != nil })!
+let mappedShared = mappedPreview.additions.first(where: { $0.peerId == nil })!
+require(mappedRule.peerId == chatId && mappedRule.text == "chat rule", "scoped rules apply to the selected iOS chat")
+require(mappedRule.id != mappedShared.id && mappedRule.androidSourceId == mappedShared.id, "shared and scoped rules with the same Android UUID coexist")
+let expectedExclusion = AyuMessageFilterExclusion(filterId: mappedShared.id, peerId: otherChatId)
+require(mappedPreview.exclusionAdditions == [expectedExclusion] && mappedPreview.exclusionCount == 0, "exclusion references the common rule and its mapped chat")
+let mappedFilters = AyuAndroidFilterImport.applying(mappedPreview, to: filters)
+require(mappedFilters.exclusions == filters.exclusions + [expectedExclusion], "confirm appends the previewed exception")
+let roundTripMapped = try JSONDecoder().decode(AyuMessageFilters.self, from: JSONEncoder().encode(mappedFilters))
+require(roundTripMapped == mappedFilters && roundTripMapped.rules.contains(mappedRule), "scoped import identity survives the preferences round trip")
+
+let repeatedPreview = androidImport.preview(against: mappedFilters, peerIdsByDialogId: assignments)
+require(repeatedPreview.additions.isEmpty && repeatedPreview.exclusionAdditions.isEmpty, "reimport leaves mapped rules and exclusions alone")
+let concurrentPreview = androidImport.preview(against: filters, peerIdsByDialogId: assignments)
+require(AyuAndroidFilterImport.applying(concurrentPreview, to: mappedFilters) == mappedFilters, "confirmation rechecks Android origin and local IDs")
+let anotherMapping = androidImport.preview(against: mappedFilters, peerIdsByDialogId: [androidChat: channelId, androidExclusionChat: otherChatId])
+require(anotherMapping.additions.count == 1 && anotherMapping.additions.first?.peerId == channelId, "same Android rule may be deliberately imported to a different chat")
+let duplicateMapping = androidImport.preview(against: filters, peerIdsByDialogId: [androidChat: chatId, androidExclusionChat: chatId])
+require(duplicateMapping.additions.count == 1 && duplicateMapping.chatRuleCount == 1 && duplicateMapping.exclusionAdditions.isEmpty, "ambiguous mappings cannot silently merge Android chats")
+
+let exclusionsOnly = try AyuAndroidFilterImport(data: JSONSerialization.data(withJSONObject: [
+    "version": 2,
+    "filters": [],
+    "exclusions": [
+        ["dialogId": androidExclusionChat, "filterId": mappedShared.id.uuidString],
+        ["dialogId": androidExclusionChat, "filterId": mappedShared.id.uuidString],
+        ["dialogId": androidChat, "filterId": reverse.id.uuidString]
+    ],
+    "peers": [String(androidExclusionChat): "@Example_Channel", String(androidChat): "https://t.me/+example"]
+]))
+let sharedOnly = AyuAndroidFilterImport.applying(preview, to: filters)
+let exclusionPreview = exclusionsOnly.preview(against: sharedOnly, peerIdsByDialogId: assignments)
+require(exclusionPreview.additions.isEmpty && exclusionPreview.exclusionAdditions == [expectedExclusion] && exclusionPreview.duplicateCount == 1 && exclusionPreview.exclusionCount == 1, "exclusion-only file skips references to local rules and deduplicates matching entries")
+require(exclusionsOnly.chatGroups.first?.usernameHint == nil && exclusionsOnly.chatGroups.last?.usernameHint == "@Example_Channel", "only plain username hints are displayed")
+var editedShared = sharedOnly
+editedShared.rules[editedShared.rules.count - 1].text = "replaced after preview"
+require(AyuAndroidFilterImport.applying(exclusionPreview, to: editedShared) == editedShared, "an exclusion cannot attach to a rule changed after preview")
+require(androidImport.preview(against: editedShared, peerIdsByDialogId: assignments).exclusionAdditions.isEmpty, "a shared UUID conflict prevents importing its exclusion")
+var removedShared = sharedOnly
+removedShared.rules.removeLast()
+require(AyuAndroidFilterImport.applying(exclusionPreview, to: removedShared) == removedShared, "an exclusion cannot attach to a rule removed after preview")
+print("Android filter import: all 33 checks passed.")

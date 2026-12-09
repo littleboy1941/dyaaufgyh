@@ -2,12 +2,21 @@ import Foundation
 
 public struct AyuAndroidFilterImportPreview {
     public let additions: [AyuMessageFilterRule]
+    public let exclusionAdditions: [AyuMessageFilterExclusion]
     public let duplicateCount: Int
     public let conflictCount: Int
     public let invalidCount: Int
     public let chatRuleCount: Int
     public let exclusionCount: Int
     public let removalCount: Int
+    fileprivate let sharedRulesForExclusions: [UUID: AyuMessageFilterRule]
+}
+
+public struct AyuAndroidFilterImportChatGroup {
+    public let dialogId: Int64
+    public let ruleCount: Int
+    public let exclusionCount: Int
+    public let usernameHint: String?
 }
 
 public struct AyuAndroidFilterImport {
@@ -21,13 +30,32 @@ public struct AyuAndroidFilterImport {
     public static let maximumFileSize = 1_048_576
     private static let maximumRuleCount = 1_000
 
+    public let chatGroups: [AyuAndroidFilterImportChatGroup]
     private let rules: [AyuMessageFilterRule]
+    private let exclusions: [AndroidExclusion]
+    private let rejectedSharedIds: Set<UUID>
     private let duplicateCount: Int
     private let conflictCount: Int
     private let invalidCount: Int
-    private let chatRuleCount: Int
-    private let exclusionCount: Int
+    private let invalidExclusionCount: Int
     private let removalCount: Int
+
+    private struct RuleOrigin: Hashable {
+        let id: UUID
+        let peerId: Int64?
+
+        init(id: UUID, peerId: Int64?) {
+            self.id = id
+            self.peerId = peerId
+        }
+
+        init?(imported rule: AyuMessageFilterRule) {
+            guard let sourceId = rule.androidSourceId, let peerId = rule.peerId else {
+                return nil
+            }
+            self.init(id: sourceId, peerId: peerId)
+        }
+    }
 
     public init(data: Data) throws {
         guard data.count <= Self.maximumFileSize else {
@@ -42,73 +70,173 @@ public struct AyuAndroidFilterImport {
             throw Error.invalidFormat
         }
 
-        var firstRuleById: [UUID: AyuMessageFilterRule] = [:]
+        var firstRuleByOrigin: [RuleOrigin: AyuMessageFilterRule] = [:]
         var rulesByOrder: [AyuMessageFilterRule] = []
-        var conflictingIds: Set<UUID> = []
-        var rowCounts: [UUID: Int] = [:]
-        for rule in export.sharedRules {
-            rowCounts[rule.id, default: 0] += 1
-            if let first = firstRuleById[rule.id] {
+        var conflictingOrigins: Set<RuleOrigin> = []
+        var rowCounts: [RuleOrigin: Int] = [:]
+        // The source file can reuse its UUID in a different Android dialog or in the shared list.
+        for rule in export.rules {
+            let origin = RuleOrigin(id: rule.id, peerId: rule.peerId)
+            rowCounts[origin, default: 0] += 1
+            if let first = firstRuleByOrigin[origin] {
                 if first != rule {
-                    conflictingIds.insert(rule.id)
+                    conflictingOrigins.insert(origin)
                 }
             } else {
-                firstRuleById[rule.id] = rule
+                firstRuleByOrigin[origin] = rule
                 rulesByOrder.append(rule)
             }
         }
 
         var rules: [AyuMessageFilterRule] = []
+        var rejectedSharedIds: Set<UUID> = []
+        var ruleCountByDialog: [Int64: Int] = [:]
         var duplicateCount = 0
         var conflictCount = 0
         var invalidCount = export.invalidCount
         for rule in rulesByOrder {
-            let count = rowCounts[rule.id, default: 1]
-            if conflictingIds.contains(rule.id) {
+            let origin = RuleOrigin(id: rule.id, peerId: rule.peerId)
+            let count = rowCounts[origin, default: 1]
+            if conflictingOrigins.contains(origin) {
                 conflictCount += count
+                if rule.peerId == nil {
+                    rejectedSharedIds.insert(rule.id)
+                }
             } else if Self.isSupported(rule) {
                 rules.append(rule)
                 duplicateCount += count - 1
+                if let dialogId = rule.peerId {
+                    ruleCountByDialog[dialogId, default: 0] += 1
+                }
             } else {
                 invalidCount += count
+                if rule.peerId == nil {
+                    rejectedSharedIds.insert(rule.id)
+                }
             }
         }
-
+        let exclusionCountByDialog = Dictionary(grouping: export.exclusions, by: \.dialogId).mapValues(\.count)
+        self.chatGroups = Set(ruleCountByDialog.keys).union(exclusionCountByDialog.keys).sorted().map { dialogId in
+            AyuAndroidFilterImportChatGroup(dialogId: dialogId, ruleCount: ruleCountByDialog[dialogId, default: 0], exclusionCount: exclusionCountByDialog[dialogId, default: 0], usernameHint: export.usernameHint(for: dialogId))
+        }
         self.rules = rules
+        self.exclusions = export.exclusions
+        self.rejectedSharedIds = rejectedSharedIds
         self.duplicateCount = duplicateCount
         self.conflictCount = conflictCount
         self.invalidCount = invalidCount
-        self.chatRuleCount = export.chatRuleCount
-        self.exclusionCount = export.exclusionCount
+        self.invalidExclusionCount = export.invalidExclusionCount
         self.removalCount = export.removalCount
     }
 
-    public func preview(against existing: AyuMessageFilters) -> AyuAndroidFilterImportPreview {
+    public func preview(against existing: AyuMessageFilters, peerIdsByDialogId: [Int64: Int64] = [:]) -> AyuAndroidFilterImportPreview {
+        // Require an explicit one-to-one assignment for the dialogs found in this file.
+        let chosenPeers = self.chatGroups.compactMap { group -> (Int64, Int64)? in
+            guard let peerId = peerIdsByDialogId[group.dialogId], peerId != 0 else {
+                return nil
+            }
+            return (group.dialogId, peerId)
+        }
+        let peerCounts = Dictionary(grouping: chosenPeers, by: { $0.1 }).mapValues(\.count)
+        let mappedPeers = Dictionary(uniqueKeysWithValues: chosenPeers.filter { peerCounts[$0.1] == 1 })
+
         let existingById = Dictionary(grouping: existing.rules, by: \.id)
+        var existingByOrigin: [RuleOrigin: [AyuMessageFilterRule]] = [:]
+        for rule in existing.rules {
+            if let origin = RuleOrigin(imported: rule) {
+                existingByOrigin[origin, default: []].append(rule)
+            }
+        }
+        var sharedRules = Self.unambiguousSharedRules(existingById)
         var additions: [AyuMessageFilterRule] = []
         var duplicateCount = self.duplicateCount
         var conflictCount = self.conflictCount
-        for rule in self.rules {
-            if let existingRules = existingById[rule.id] {
-                if existingRules.allSatisfy({ $0 == rule }) {
+        var chatRuleCount = 0
+        for sourceRule in self.rules {
+            if let dialogId = sourceRule.peerId {
+                guard let peerId = mappedPeers[dialogId] else {
+                    chatRuleCount += 1
+                    continue
+                }
+                let origin = RuleOrigin(id: sourceRule.id, peerId: peerId)
+                let existingRules = existingByOrigin[origin, default: []]
+                let rule = AyuMessageFilterRule(id: existingRules.first?.id ?? UUID(), peerId: peerId, text: sourceRule.text, reversed: sourceRule.reversed, caseInsensitive: sourceRule.caseInsensitive, enabled: sourceRule.enabled, isRegex: true, androidSourceId: sourceRule.id)
+                if existingRules.isEmpty {
+                    additions.append(rule)
+                } else if existingRules.allSatisfy({ $0 == rule }) {
                     duplicateCount += 1
                 } else {
                     conflictCount += 1
                 }
+            } else if let existingRules = existingById[sourceRule.id] {
+                if existingRules.allSatisfy({ $0 == sourceRule }) {
+                    duplicateCount += 1
+                } else {
+                    conflictCount += 1
+                    sharedRules.removeValue(forKey: sourceRule.id)
+                }
             } else {
-                additions.append(rule)
+                additions.append(sourceRule)
+                sharedRules[sourceRule.id] = sourceRule
             }
         }
-        return AyuAndroidFilterImportPreview(additions: additions, duplicateCount: duplicateCount, conflictCount: conflictCount, invalidCount: self.invalidCount, chatRuleCount: self.chatRuleCount, exclusionCount: self.exclusionCount, removalCount: self.removalCount)
+
+        var exclusionAdditions: [AyuMessageFilterExclusion] = []
+        var sharedRulesForExclusions: [UUID: AyuMessageFilterRule] = [:]
+        var exclusionCount = self.invalidExclusionCount
+        var knownExclusions = Set(existing.exclusions)
+        for source in self.exclusions {
+            guard let peerId = mappedPeers[source.dialogId], !self.rejectedSharedIds.contains(source.filterId),
+                  let sharedRule = sharedRules[source.filterId] else {
+                exclusionCount += 1
+                continue
+            }
+            let exclusion = AyuMessageFilterExclusion(filterId: source.filterId, peerId: peerId)
+            if knownExclusions.insert(exclusion).inserted {
+                exclusionAdditions.append(exclusion)
+                sharedRulesForExclusions[sharedRule.id] = sharedRule
+            } else {
+                duplicateCount += 1
+            }
+        }
+        return AyuAndroidFilterImportPreview(additions: additions, exclusionAdditions: exclusionAdditions, duplicateCount: duplicateCount, conflictCount: conflictCount, invalidCount: self.invalidCount, chatRuleCount: chatRuleCount, exclusionCount: exclusionCount, removalCount: self.removalCount, sharedRulesForExclusions: sharedRulesForExclusions)
     }
 
     public static func applying(_ preview: AyuAndroidFilterImportPreview, to existing: AyuMessageFilters) -> AyuMessageFilters {
         var result = existing
         var ids = Set(result.rules.map(\.id))
-        for rule in preview.additions where ids.insert(rule.id).inserted {
+        var origins = Set(result.rules.compactMap(RuleOrigin.init(imported:)))
+        for rule in preview.additions {
+            guard !ids.contains(rule.id) else {
+                continue
+            }
+            if let origin = RuleOrigin(imported: rule), !origins.insert(origin).inserted {
+                continue
+            }
+            ids.insert(rule.id)
             result.rules.append(rule)
         }
+        if !preview.exclusionAdditions.isEmpty {
+            let sharedRules = Self.unambiguousSharedRules(Dictionary(grouping: result.rules, by: \.id))
+            var exclusions = Set(result.exclusions)
+            for exclusion in preview.exclusionAdditions {
+                guard let expectedRule = preview.sharedRulesForExclusions[exclusion.filterId],
+                      sharedRules[exclusion.filterId] == expectedRule, exclusions.insert(exclusion).inserted else {
+                    continue
+                }
+                result.exclusions.append(exclusion)
+            }
+        }
         return result
+    }
+
+    private static func unambiguousSharedRules(_ rulesById: [UUID: [AyuMessageFilterRule]]) -> [UUID: AyuMessageFilterRule] {
+        return rulesById.compactMapValues { rules in
+            guard let rule = rules.first, rule.peerId == nil, rules.allSatisfy({ $0 == rule }) else {
+                return nil
+            }
+            return rule
+        }
     }
 
     private static func isSupported(_ rule: AyuMessageFilterRule) -> Bool {
@@ -121,13 +249,14 @@ public struct AyuAndroidFilterImport {
 
     private struct AndroidExport: Decodable {
         private enum CodingKeys: String, CodingKey {
-            case version, filters, exclusions, removeExclusions, removeFiltersById
+            case version, filters, exclusions, removeExclusions, removeFiltersById, peers
         }
 
-        var sharedRules: [AyuMessageFilterRule] = []
-        var chatRuleCount = 0
+        var rules: [AyuMessageFilterRule] = []
+        var exclusions: [AndroidExclusion] = []
         var invalidCount = 0
-        let exclusionCount: Int
+        var invalidExclusionCount = 0
+        let peerHints: [String: String]
         let removalCount: Int
 
         init(from decoder: Decoder) throws {
@@ -142,52 +271,70 @@ public struct AyuAndroidFilterImport {
             }
             while !rows.isAtEnd {
                 let rowDecoder = try rows.superDecoder()
-                switch try? AndroidRule(from: rowDecoder) {
-                case let .shared(rule):
-                    self.sharedRules.append(rule)
-                case .chat:
-                    self.chatRuleCount += 1
-                case nil:
+                if let rule = try? AyuMessageFilterRule(androidDecoder: rowDecoder) {
+                    self.rules.append(rule)
+                } else {
                     self.invalidCount += 1
+                }
+            }
+            if var rows = try? container.nestedUnkeyedContainer(forKey: .exclusions) {
+                guard (rows.count ?? 0) <= AyuAndroidFilterImport.maximumRuleCount else {
+                    throw Error.tooManyRules
+                }
+                while !rows.isAtEnd {
+                    let rowDecoder = try rows.superDecoder()
+                    if let exclusion = try? AndroidExclusion(from: rowDecoder), exclusion.dialogId != 0 {
+                        self.exclusions.append(exclusion)
+                    } else {
+                        self.invalidExclusionCount += 1
+                    }
                 }
             }
 
             func entryCount(_ key: CodingKeys) -> Int {
                 return (try? container.nestedUnkeyedContainer(forKey: key).count) ?? 0
             }
-            self.exclusionCount = entryCount(.exclusions)
+            self.peerHints = (try? container.decode([String: String].self, forKey: .peers)) ?? [:]
             self.removalCount = entryCount(.removeExclusions) + entryCount(.removeFiltersById)
+        }
+
+        func usernameHint(for dialogId: Int64) -> String? {
+            guard let hint = self.peerHints[String(dialogId)], hint.first == "@", (2 ... 33).contains(hint.utf8.count),
+                  hint.utf8.dropFirst().allSatisfy({ (65 ... 90).contains($0) || (97 ... 122).contains($0) || (48 ... 57).contains($0) || $0 == 95 }) else {
+                return nil
+            }
+            return hint
         }
     }
 
-    private enum AndroidRule: Decodable {
-        private enum CodingKeys: String, CodingKey {
-            case id, dialogId, text, reversed, caseInsensitive, enabled
-        }
+    private struct AndroidExclusion: Decodable {
+        let filterId: UUID
+        let dialogId: Int64
+    }
+}
 
-        case shared(AyuMessageFilterRule)
-        case chat
+private extension AyuMessageFilterRule {
+    enum AndroidCodingKeys: String, CodingKey {
+        case id, dialogId, text, reversed, caseInsensitive, enabled
+    }
 
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            guard container.contains(.dialogId) else {
-                throw Error.invalidFormat
-            }
-            if try container.decodeNil(forKey: .dialogId) {
-                self = .shared(AyuMessageFilterRule(
-                    id: try container.decode(UUID.self, forKey: .id),
-                    text: try container.decode(String.self, forKey: .text),
-                    reversed: try container.decode(Bool.self, forKey: .reversed),
-                    caseInsensitive: try container.decode(Bool.self, forKey: .caseInsensitive),
-                    enabled: try container.decode(Bool.self, forKey: .enabled),
-                    isRegex: true
-                ))
-            } else {
-                guard try container.decode(Int64.self, forKey: .dialogId) != 0 else {
-                    throw Error.invalidFormat
-                }
-                self = .chat
-            }
+    init(androidDecoder: Decoder) throws {
+        let container = try androidDecoder.container(keyedBy: AndroidCodingKeys.self)
+        guard container.contains(.dialogId) else {
+            throw AyuAndroidFilterImport.Error.invalidFormat
         }
+        let dialogId = try container.decodeIfPresent(Int64.self, forKey: .dialogId)
+        guard dialogId != 0 else {
+            throw AyuAndroidFilterImport.Error.invalidFormat
+        }
+        self.init(
+            id: try container.decode(UUID.self, forKey: .id),
+            peerId: dialogId,
+            text: try container.decode(String.self, forKey: .text),
+            reversed: try container.decode(Bool.self, forKey: .reversed),
+            caseInsensitive: try container.decode(Bool.self, forKey: .caseInsensitive),
+            enabled: try container.decode(Bool.self, forKey: .enabled),
+            isRegex: true
+        )
     }
 }
