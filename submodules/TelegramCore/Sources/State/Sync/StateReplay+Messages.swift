@@ -64,6 +64,9 @@ extension ReplayContext {
         // dialog's top (`.UpperHistoryBlock`) or a `.Random` copy may be older than an edit recorded meanwhile.
         if location == .InOrder {
             for message in messages where message.attributes.contains(where: { $0 is EditedMessageAttribute }) {
+                if case let .Id(id) = message.id, let previousMessage = transaction.getMessage(id) {
+                    ayuRecordEdit(transaction: transaction, previousMessage: previousMessage, updatedMessage: message)
+                }
                 transaction.recordMessageEdit(message)
             }
         }
@@ -373,7 +376,9 @@ extension ReplayContext {
                 generatedEvent = reactionGeneratedEvent(previousMessage.reactionsAttribute, message.reactionsAttribute, message: message, transaction: transaction)
             }
 
-            return .update(mergedServerMessageUpdate(previous: previousMessage, updated: message))
+            let updatedMessage = mergedServerMessageUpdate(previous: previousMessage, updated: message)
+            ayuRecordEdit(transaction: transaction, previousMessage: previousMessage, updatedMessage: updatedMessage)
+            return .update(updatedMessage)
         })
         // A fetch in flight may be bringing the message with its old content, over the edited one or, with none stored
         // here, instead of it; it stores this edit in its place (Postbox's record of recent edits,

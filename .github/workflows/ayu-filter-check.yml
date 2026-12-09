@@ -1,0 +1,28 @@
+name: Check Goldagram message filters
+
+on:
+  push:
+    branches: [goldagram/filters-13.5]
+    paths:
+      - .github/workflows/ayu-filter-check.yml
+      - submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift
+      - tools/ayu-message-filter-check/**
+
+permissions:
+  contents: read
+
+jobs:
+  swift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift
+            tools/ayu-message-filter-check/main.swift
+          sparse-checkout-cone-mode: false
+      - name: Compile and run filter checks
+        run: |
+          swiftc -warnings-as-errors submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift tools/ayu-message-filter-check/main.swift -o "$RUNNER_TEMP/ayu-message-filter-check"
+          "$RUNNER_TEMP/ayu-message-filter-check"

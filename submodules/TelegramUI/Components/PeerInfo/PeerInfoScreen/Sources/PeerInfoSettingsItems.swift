@@ -285,7 +285,7 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
     }))
     
     items[.advanced]!.append(PeerInfoScreenDisclosureItem(id: 7, text: "Goldagram", icon: PresentationResourcesSettings.appearance, action: {
-        interaction.openSettings(.ayuRoundEffects)
+        interaction.openSettings(.ayuGoldagramSettings)
     }))
 
     let languageName = presentationData.strings.primaryComponent.localizedName

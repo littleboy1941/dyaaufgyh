@@ -3756,6 +3756,27 @@ private func proxySearchableItems(context: AccountContext, servers: [ProxyServer
     return items
 }
 
+private func ayuGoldagramSearchableItems() -> [SettingsSearchableItem] {
+    let items: [(id: String, title: String, alternate: [String], breadcrumbs: [String])] = [
+        ("goldagram", "Goldagram", ["Голдаграм", "AyuGram", "Аюграм", "Ауграм"], []),
+        ("goldagram/tv-static", "ТВ-шум (фронтальная камера)", ["эффекты кружков", "кружки", "кружок", "tv static"], ["Goldagram"]),
+        ("goldagram/blob-tracking", "Блоб-трекинг (основная камера)", ["эффекты кружков", "кружки", "кружок", "задняя камера", "blob tracking"], ["Goldagram"]),
+        ("goldagram/edit-history", "Сохранять историю правок", ["история правок", "история изменений", "edit history"], ["Goldagram"])
+    ]
+    return items.map { item in
+        return SettingsSearchableItem(
+            id: item.id,
+            title: item.title,
+            alternate: item.alternate,
+            icon: .appearance,
+            breadcrumbs: item.breadcrumbs,
+            present: { context, _, present in
+                present(.push, ayuGoldagramSettingsController(context: context))
+            }
+        )
+    }
+}
+
 private func energySavingSearchableItems(context: AccountContext) -> [SettingsSearchableItem] {
     let icon: SettingsSearchableItemIcon = .powerSaving
     let strings = context.sharedContext.currentPresentationData.with { $0 }.strings
@@ -4435,6 +4456,8 @@ func settingsSearchableItems(
         
         let appearanceItems = appearanceSearchableItems(context: context)
         allItems.append(contentsOf: appearanceItems)
+
+        allItems.append(contentsOf: ayuGoldagramSearchableItems())
         
         let powerSavingItems = energySavingSearchableItems(context: context)
         allItems.append(contentsOf: powerSavingItems)

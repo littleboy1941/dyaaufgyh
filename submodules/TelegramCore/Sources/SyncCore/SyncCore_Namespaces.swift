@@ -364,6 +364,7 @@ private enum PreferencesKeyValues: Int32 {
     case aiComposeChatStyle = 56
     case pendingEphemeralSendPeers = 57
     case ayuSettings = 500
+    case ayuMessageFilters = 501
 }
 
 public func applicationSpecificPreferencesKey(_ value: Int32) -> ValueBoxKey {
@@ -382,6 +383,12 @@ public struct PreferencesKeys {
     public static let ayuSettings: ValueBoxKey = {
         let key = ValueBoxKey(length: 4)
         key.setInt32(0, value: PreferencesKeyValues.ayuSettings.rawValue)
+        return key
+    }()
+
+    public static let ayuMessageFilters: ValueBoxKey = {
+        let key = ValueBoxKey(length: 4)
+        key.setInt32(0, value: PreferencesKeyValues.ayuMessageFilters.rawValue)
         return key
     }()
 
