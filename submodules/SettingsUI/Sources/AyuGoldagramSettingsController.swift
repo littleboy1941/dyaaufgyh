@@ -11,6 +11,8 @@ private enum AyuGoldagramSetting: Int32 {
     case tvStatic
     case blobTrack
     case saveEditHistory
+    case showMessageSeconds
+    case hideSimilarChannels
     case messageFilters
 
     var title: String {
@@ -21,6 +23,10 @@ private enum AyuGoldagramSetting: Int32 {
             return "Блоб-трекинг (основная камера)"
         case .saveEditHistory:
             return "Сохранять историю правок"
+        case .showMessageSeconds:
+            return "Показывать секунды"
+        case .hideSimilarChannels:
+            return "Скрыть похожие каналы"
         case .messageFilters:
             return "Фильтры сообщений"
         }
@@ -32,7 +38,20 @@ private enum AyuGoldagramSetting: Int32 {
             return AyuRoundEffects.tvStaticKey
         case .blobTrack:
             return AyuRoundEffects.blobTrackKey
-        case .saveEditHistory, .messageFilters:
+        case .saveEditHistory, .showMessageSeconds, .hideSimilarChannels, .messageFilters:
+            return nil
+        }
+    }
+
+    var accountSettingKey: WritableKeyPath<AyuSettings, Bool>? {
+        switch self {
+        case .saveEditHistory:
+            return \.saveEditHistory
+        case .showMessageSeconds:
+            return \.showMessageSeconds
+        case .hideSimilarChannels:
+            return \.hideSimilarChannels
+        case .tvStatic, .blobTrack, .messageFilters:
             return nil
         }
     }
@@ -50,7 +69,7 @@ private struct AyuGoldagramSettingEntry: ItemListNodeEntry {
     var section: ItemListSectionId {
         switch self.setting {
         case .tvStatic, .blobTrack: return 0
-        case .saveEditHistory: return 1
+        case .saveEditHistory, .showMessageSeconds, .hideSimilarChannels: return 1
         case .messageFilters: return 2
         }
     }
@@ -87,10 +106,10 @@ public func ayuGoldagramSettingsController(context: AccountContext) -> ViewContr
         if let key = setting.roundEffectKey {
             UserDefaults.standard.set(value, forKey: key)
             roundEntriesPromise.set(roundEntries())
-        } else if setting == .saveEditHistory {
+        } else if let key = setting.accountSettingKey {
             let _ = context.engine.ayuUpdateSettings { settings in
                 var settings = settings
-                settings.saveEditHistory = value
+                settings[keyPath: key] = value
                 return settings
             }.start()
         }
@@ -108,6 +127,8 @@ public func ayuGoldagramSettingsController(context: AccountContext) -> ViewContr
         let controllerState = ItemListControllerState(presentationData: presentation, title: .text("Goldagram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
         let entries = roundEntries + [
             AyuGoldagramSettingEntry(setting: .saveEditHistory, value: settings.saveEditHistory),
+            AyuGoldagramSettingEntry(setting: .showMessageSeconds, value: settings.showMessageSeconds),
+            AyuGoldagramSettingEntry(setting: .hideSimilarChannels, value: settings.hideSimilarChannels),
             AyuGoldagramSettingEntry(setting: .messageFilters, value: false)
         ]
         let listState = ItemListNodeState(presentationData: presentation, entries: entries, style: .blocks, animateChanges: true)

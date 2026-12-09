@@ -2054,6 +2054,47 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
             })))
         }
 
+        let isRegularChatSubject: Bool
+        switch chatPresentationInterfaceState.subject {
+        case nil, .message?:
+            isRegularChatSubject = true
+        default:
+            isRegularChatSubject = false
+        }
+        if isRegularChatSubject, !isEmbeddedMode, messages.count == 1,
+           case let .peer(peerId) = chatPresentationInterfaceState.chatLocation,
+           message.id.peerId == peerId, message.id.namespace == Namespaces.Message.Cloud,
+           message.flags.contains(.Incoming), message.media.isEmpty, !message.text.isEmpty,
+           message.groupingKey == nil, !message.hasMediaViewTimer, updatingMessageMedia[message.id] == nil,
+           !message.attributes.contains(where: { $0 is EphemeralMessageAttribute || $0 is ReplyMarkupMessageAttribute || $0 is AyuDeletedMessageAttribute }) {
+            actions.append(.action(ContextMenuActionItem(text: "Фильтры этого чата", icon: { theme in
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Search"), color: theme.actionSheet.primaryTextColor)
+            }, action: { c, _ in
+                c?.dismiss(completion: {
+                    let controller = ayuMessageFiltersController(context: context, peerId: peerId.toInt64())
+                    controllerInteraction.navigationController()?.pushViewController(controller)
+                })
+            })))
+
+            if !isCopyProtected, !chatPresentationInterfaceState.myCopyProtectionEnabled, !message.isSelfExpiring,
+               activeTranslateToLang == nil, richMessageMarkdown == nil,
+               let item = messageNode?.item, item.message.id == message.id,
+               case .generic = item.content.firstMessageAttributes.contentTypeHint,
+               item.content.firstMessageAttributes.ayuFilterPlaceholder == nil,
+               message.textEntitiesAttribute?.entities.isEmpty ?? true,
+               message.text.rangeOfCharacter(from: .newlines) == nil,
+               !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                actions.append(.action(ContextMenuActionItem(text: "Создать фильтр из текста", icon: { theme in
+                    return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Edit"), color: theme.actionSheet.primaryTextColor)
+                }, action: { c, _ in
+                    c?.dismiss(completion: {
+                        let controller = ayuNewChatMessageFilterController(context: context, peerId: peerId.toInt64(), text: message.text)
+                        controllerInteraction.navigationController()?.pushViewController(controller)
+                    })
+                })))
+            }
+        }
+
         if !hasViewStats, messages[0].forwardInfo == nil {
             for media in message.media {
                 if let poll = media as? TelegramMediaPoll, message.id.namespace == Namespaces.Message.Cloud, poll.pollId.namespace == Namespaces.Media.CloudPoll, poll.results.canViewStats {

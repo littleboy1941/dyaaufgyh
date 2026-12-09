@@ -214,14 +214,26 @@ public struct RecommendedChannels: Equatable {
     }
 }
 
-func _internal_recommendedChannelPeerIds(account: Account, peerId: EnginePeer.Id?) -> Signal<[EnginePeer.Id]?, NoError> {
-    let key = PostboxViewKey.cachedItem(entryId(peerId: peerId))
-    return account.postbox.combinedView(keys: [key])
-    |> mapToSignal { views -> Signal<[EnginePeer.Id]?, NoError> in
-        guard let cachedChannels = (views.views[key] as? CachedItemView)?.value?.get(CachedRecommendedChannels.self), !cachedChannels.peerIds.isEmpty else {
-            return .single(nil)
+private func recommendedChannelsCache(account: Account, peerId: EnginePeer.Id?) -> Signal<CachedRecommendedChannels?, NoError> {
+    let cacheKey = PostboxViewKey.cachedItem(entryId(peerId: peerId))
+    let settings = TelegramEngine.EngineData.Item.Configuration.Ayu()
+    let viewKeys = peerId == nil ? [cacheKey] : [cacheKey, settings.key]
+    return account.postbox.combinedView(keys: viewKeys)
+    |> map { views -> CachedRecommendedChannels? in
+        if let settingsView = views.views[settings.key], settings.extract(view: settingsView).hideSimilarChannels {
+            return nil
         }
-        return .single(cachedChannels.peerIds)
+        return (views.views[cacheKey] as? CachedItemView)?.value?.get(CachedRecommendedChannels.self)
+    }
+}
+
+func _internal_recommendedChannelPeerIds(account: Account, peerId: EnginePeer.Id?) -> Signal<[EnginePeer.Id]?, NoError> {
+    return recommendedChannelsCache(account: account, peerId: peerId)
+    |> map { cachedChannels -> [EnginePeer.Id]? in
+        guard let cachedChannels, !cachedChannels.peerIds.isEmpty else {
+            return nil
+        }
+        return cachedChannels.peerIds
     }
 }
 
@@ -237,10 +249,9 @@ func _internal_recommendedAppPeerIds(account: Account) -> Signal<[EnginePeer.Id]
 }
 
 func _internal_recommendedChannels(account: Account, peerId: EnginePeer.Id?) -> Signal<RecommendedChannels?, NoError> {
-    let key = PostboxViewKey.cachedItem(entryId(peerId: peerId))
-    return account.postbox.combinedView(keys: [key])
-    |> mapToSignal { views -> Signal<RecommendedChannels?, NoError> in
-        guard let cachedChannels = (views.views[key] as? CachedItemView)?.value?.get(CachedRecommendedChannels.self) else {
+    return recommendedChannelsCache(account: account, peerId: peerId)
+    |> mapToSignal { cachedChannels -> Signal<RecommendedChannels?, NoError> in
+        guard let cachedChannels else {
             return .single(nil)
         }
         if cachedChannels.peerIds.isEmpty {

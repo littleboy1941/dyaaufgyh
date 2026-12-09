@@ -84,6 +84,7 @@ public final class ChatMessageItemAssociatedData: Equatable {
     public let hostHandlesGestures: Bool
     public let isParticipant: Bool
     public let invitedOn: Int32?
+    public let ayuShowMessageSeconds: Bool
     
     public init(
         automaticDownloadPeerType: MediaAutoDownloadPeerType,
@@ -130,7 +131,8 @@ public final class ChatMessageItemAssociatedData: Equatable {
         hidesAuthorHeader: Bool = false,
         hidesShareButton: Bool = false,
         textLineSpacing: CGFloat? = nil,
-        hostHandlesGestures: Bool = false
+        hostHandlesGestures: Bool = false,
+        ayuShowMessageSeconds: Bool = false
     ) {
         self.automaticDownloadPeerType = automaticDownloadPeerType
         self.automaticDownloadPeerId = automaticDownloadPeerId
@@ -177,6 +179,7 @@ public final class ChatMessageItemAssociatedData: Equatable {
         self.hostHandlesGestures = hostHandlesGestures
         self.isParticipant = isParticipant
         self.invitedOn = invitedOn
+        self.ayuShowMessageSeconds = ayuShowMessageSeconds
     }
     
     public static func == (lhs: ChatMessageItemAssociatedData, rhs: ChatMessageItemAssociatedData) -> Bool {
@@ -301,6 +304,9 @@ public final class ChatMessageItemAssociatedData: Equatable {
             return false
         }
         if lhs.invitedOn != rhs.invitedOn {
+            return false
+        }
+        if lhs.ayuShowMessageSeconds != rhs.ayuShowMessageSeconds {
             return false
         }
         return true

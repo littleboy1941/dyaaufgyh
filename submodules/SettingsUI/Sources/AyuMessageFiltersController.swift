@@ -14,7 +14,7 @@ private struct AyuMessageFiltersArguments {
 
 private enum AyuMessageFiltersEntry: ItemListNodeEntry {
     case sharedInChats(Bool)
-    case addRule
+    case addRule(isChatSpecific: Bool)
     case rule(Int, AyuMessageFilterRule)
 
     var section: ItemListSectionId {
@@ -57,8 +57,9 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
         switch self {
         case let .sharedInChats(value):
             return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: "Общие фильтры в чатах", value: value, sectionId: self.section, style: .blocks, updated: arguments.updateSharedInChats)
-        case .addRule:
-            return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: "Добавить общий фильтр", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
+        case let .addRule(isChatSpecific):
+            let title = isChatSpecific ? "Добавить фильтр чата" : "Добавить общий фильтр"
+            return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: title, kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
                 arguments.editRule(nil)
             })
         case let .rule(_, rule):
@@ -75,7 +76,7 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
     }
 }
 
-func ayuMessageFiltersController(context: AccountContext) -> ViewController {
+public func ayuMessageFiltersController(context: AccountContext, peerId: Int64? = nil) -> ViewController {
     var push: (ViewController) -> Void = { _ in }
     let arguments = AyuMessageFiltersArguments(updateSharedInChats: { value in
         let _ = context.engine.ayuUpdateMessageFilters { filters in
@@ -84,7 +85,7 @@ func ayuMessageFiltersController(context: AccountContext) -> ViewController {
             return filters
         }.start()
     }, editRule: { rule in
-        push(ayuMessageFilterEditorController(context: context, rule: rule))
+        push(ayuMessageFilterEditorController(context: context, peerId: peerId, rule: rule))
     })
 
     let signal = combineLatest(
@@ -94,9 +95,15 @@ func ayuMessageFiltersController(context: AccountContext) -> ViewController {
     )
     |> map { presentationData, filters -> (ItemListControllerState, (ItemListNodeState, Any)) in
         let presentation = ItemListPresentationData(presentationData)
-        let controllerState = ItemListControllerState(presentationData: presentation, title: .text("Фильтры сообщений"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
-        var entries: [AyuMessageFiltersEntry] = [.sharedInChats(filters.enableSharedInChats), .addRule]
-        entries += filters.rules.filter { $0.peerId == nil }.enumerated().map { .rule($0.offset, $0.element) }
+        let title = peerId == nil ? "Фильтры сообщений" : "Фильтры этого чата"
+        let controllerState = ItemListControllerState(presentationData: presentation, title: .text(title), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
+        var entries: [AyuMessageFiltersEntry] = []
+        if peerId == nil {
+            entries.append(.sharedInChats(filters.enableSharedInChats))
+        }
+        entries.append(.addRule(isChatSpecific: peerId != nil))
+        let rules = filters.rules.filter { $0.peerId == peerId }
+        entries += rules.enumerated().map { .rule($0.offset, $0.element) }
         let listState = ItemListNodeState(presentationData: presentation, entries: entries, style: .blocks, animateChanges: true)
         return (controllerState, (listState, arguments))
     }
@@ -176,8 +183,12 @@ private enum AyuMessageFilterEditorEntry: ItemListNodeEntry {
     }
 }
 
-private func ayuMessageFilterEditorController(context: AccountContext, rule: AyuMessageFilterRule?) -> ViewController {
-    var draft = rule ?? AyuMessageFilterRule(text: "")
+public func ayuNewChatMessageFilterController(context: AccountContext, peerId: Int64, text: String) -> ViewController {
+    return ayuMessageFilterEditorController(context: context, peerId: peerId, rule: nil, initialText: text)
+}
+
+private func ayuMessageFilterEditorController(context: AccountContext, peerId: Int64?, rule: AyuMessageFilterRule?, initialText: String = "") -> ViewController {
+    var draft = rule ?? AyuMessageFilterRule(peerId: peerId, text: initialText)
     let draftPromise = ValuePromise(draft, ignoreRepeated: true)
     var close: () -> Void = {}
     var requestRemoval: () -> Void = {}
@@ -205,7 +216,7 @@ private func ayuMessageFilterEditorController(context: AccountContext, rule: Ayu
         let updatedRule = result
         commit { filters in
             var filters = filters
-            if let index = filters.rules.firstIndex(where: { $0.id == updatedRule.id }) {
+            if let index = filters.rules.firstIndex(where: { $0.id == updatedRule.id && $0.peerId == peerId }) {
                 filters.rules[index] = updatedRule
             } else if rule == nil {
                 filters.rules.append(updatedRule)
@@ -220,7 +231,12 @@ private func ayuMessageFilterEditorController(context: AccountContext, rule: Ayu
     |> map { presentationData, draft -> (ItemListControllerState, (ItemListNodeState, Any)) in
         let presentation = ItemListPresentationData(presentationData)
         let save = ItemListNavigationButton(content: .text(presentationData.strings.Common_Done), style: .bold, enabled: !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, action: arguments.save)
-        let title = rule == nil ? "Новый фильтр" : "Фильтр"
+        let title: String
+        if peerId == nil {
+            title = rule == nil ? "Новый фильтр" : "Фильтр"
+        } else {
+            title = rule == nil ? "Новый фильтр чата" : "Фильтр чата"
+        }
         let controllerState = ItemListControllerState(presentationData: presentation, title: .text(title), leftNavigationButton: nil, rightNavigationButton: save, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
         var entries: [AyuMessageFilterEditorEntry] = [.text(draft.text), .enabled(draft.enabled), .caseInsensitive(draft.caseInsensitive), .reversed(draft.reversed)]
         if rule != nil {
@@ -244,7 +260,7 @@ private func ayuMessageFilterEditorController(context: AccountContext, rule: Ayu
             TextAlertAction(type: .destructiveAction, title: strings.Common_Delete, action: {
                 commit { filters in
                     var filters = filters
-                    filters.rules.removeAll { $0.id == rule.id }
+                    filters.rules.removeAll { $0.id == rule.id && $0.peerId == peerId }
                     filters.exclusions.removeAll { $0.filterId == rule.id }
                     return filters
                 }

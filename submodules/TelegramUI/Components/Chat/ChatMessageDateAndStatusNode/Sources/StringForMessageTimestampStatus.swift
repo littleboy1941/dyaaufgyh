@@ -163,7 +163,8 @@ public func stringForMessageTimestampStatus(
         timestamp = orignalDate
     }
     
-    var dateText = stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat)
+    let showSeconds = associatedData.ayuShowMessageSeconds && message.scheduleTime == nil && !Namespaces.Message.allScheduled.contains(message.id.namespace)
+    var dateText = stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat, withSeconds: showSeconds)
     if timestamp == scheduleWhenOnlineTimestamp {
         dateText = "         "
     }
