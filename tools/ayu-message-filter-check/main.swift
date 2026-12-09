@@ -136,4 +136,13 @@ expectImportError(.invalidFormat, Data(#"{"version":2,"filters":{}}"#.utf8), "fi
 expectImportError(.fileTooLarge, Data(count: AyuAndroidFilterImport.maximumFileSize + 1), "import rejects excess file bytes")
 let oversizedList = try JSONSerialization.data(withJSONObject: ["version": 2, "filters": Array(repeating: NSNull(), count: 1001)])
 expectImportError(.tooManyRules, oversizedList, "import rejects excessive rows before compiling patterns")
-print("Android filter import: all 16 checks passed.")
+let whitespaceImport = try AyuAndroidFilterImport(data: JSONSerialization.data(withJSONObject: [
+    "version": 2,
+    "filters": [androidRule(importedId, " "), androidRule(conflictedId, "<typewriter>")],
+    "removeFiltersById": ["unexpected": true],
+    "removeExclusions": "unexpected"
+]))
+let whitespacePreview = whitespaceImport.preview(against: filters)
+require(whitespacePreview.additions.map(\.text) == [" ", "<typewriter>"], "spaces and text resembling Android tags remain valid")
+require(whitespacePreview.removalCount == 0, "malformed removal directives do not affect valid additions")
+print("Android filter import: all 18 checks passed.")

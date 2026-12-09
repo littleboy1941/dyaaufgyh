@@ -112,9 +112,8 @@ public struct AyuAndroidFilterImport {
     }
 
     private static func isSupported(_ rule: AyuMessageFilterRule) -> Bool {
-        guard !rule.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              rule.text.range(of: "<button", options: .caseInsensitive) == nil,
-              rule.text.range(of: "<type", options: .caseInsensitive) == nil else {
+        let androidMarkers = ["<button>", "</button>", "<type>", "</type>"]
+        guard !rule.text.isEmpty, !androidMarkers.contains(where: { rule.text.range(of: $0, options: .caseInsensitive) != nil }) else {
             return false
         }
         return AyuMessageFilterRule.isValidRegularExpression(rule.text, caseInsensitive: rule.caseInsensitive)
@@ -153,14 +152,11 @@ public struct AyuAndroidFilterImport {
                 }
             }
 
-            func entryCount(_ key: CodingKeys) throws -> Int {
-                guard container.contains(key), try !container.decodeNil(forKey: key) else {
-                    return 0
-                }
-                return try container.nestedUnkeyedContainer(forKey: key).count ?? 0
+            func entryCount(_ key: CodingKeys) -> Int {
+                return (try? container.nestedUnkeyedContainer(forKey: key).count) ?? 0
             }
-            self.exclusionCount = try entryCount(.exclusions)
-            self.removalCount = try entryCount(.removeExclusions) + entryCount(.removeFiltersById)
+            self.exclusionCount = entryCount(.exclusions)
+            self.removalCount = entryCount(.removeExclusions) + entryCount(.removeFiltersById)
         }
     }
 

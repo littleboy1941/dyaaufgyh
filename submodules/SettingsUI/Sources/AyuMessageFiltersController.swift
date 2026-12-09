@@ -10,12 +10,14 @@ import PresentationDataUtils
 private struct AyuMessageFiltersArguments {
     let updateSharedInChats: (Bool) -> Void
     let editRule: (AyuMessageFilterRule?) -> Void
+    let importAndroidRules: () -> Void
     let updateSharedRuleExclusion: (UUID, Bool) -> Void
 }
 
 private enum AyuMessageFiltersEntry: ItemListNodeEntry {
     case sharedInChats(Bool)
     case addRule(isChatSpecific: Bool)
+    case importAndroidRules
     case rule(Int, AyuMessageFilterRule)
     case exclusionsHeader
     case sharedRuleExclusion(Int, AyuMessageFilterRule, Bool)
@@ -25,7 +27,7 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
         switch self {
         case .sharedInChats:
             return 0
-        case .addRule, .rule:
+        case .addRule, .importAndroidRules, .rule:
             return 1
         case .exclusionsHeader, .sharedRuleExclusion, .exclusionsInfo:
             return 2
@@ -38,6 +40,8 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
             return "sharedInChats"
         case .addRule:
             return "addRule"
+        case .importAndroidRules:
+            return "importAndroidRules"
         case let .rule(_, rule):
             return rule.id
         case .exclusionsHeader:
@@ -53,7 +57,11 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
         switch self {
         case .sharedInChats, .addRule, .exclusionsHeader:
             return 0
-        case let .rule(index, _), let .sharedRuleExclusion(index, _, _):
+        case .importAndroidRules:
+            return 1
+        case let .rule(index, _):
+            return index + 2
+        case let .sharedRuleExclusion(index, _, _):
             return index + 1
         case .exclusionsInfo:
             return Int.max
@@ -77,6 +85,8 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
             return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: title, kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
                 arguments.editRule(nil)
             })
+        case .importAndroidRules:
+            return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: "Импортировать фильтры AyuGram Android", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: arguments.importAndroidRules)
         case let .rule(_, rule):
             var labels: [String] = []
             if rule.isRegex {
@@ -104,6 +114,7 @@ private enum AyuMessageFiltersEntry: ItemListNodeEntry {
 
 public func ayuMessageFiltersController(context: AccountContext, peerId: Int64? = nil) -> ViewController {
     var push: (ViewController) -> Void = { _ in }
+    var importAndroidRules: () -> Void = {}
     let arguments = AyuMessageFiltersArguments(updateSharedInChats: { value in
         let _ = context.engine.ayuUpdateMessageFilters { filters in
             var filters = filters
@@ -112,6 +123,8 @@ public func ayuMessageFiltersController(context: AccountContext, peerId: Int64? 
         }.start()
     }, editRule: { rule in
         push(ayuMessageFilterEditorController(context: context, peerId: peerId, rule: rule))
+    }, importAndroidRules: {
+        importAndroidRules()
     }, updateSharedRuleExclusion: { ruleId, isExcluded in
         guard let peerId else {
             return
@@ -147,6 +160,9 @@ public func ayuMessageFiltersController(context: AccountContext, peerId: Int64? 
             entries.append(.sharedInChats(filters.enableSharedInChats))
         }
         entries.append(.addRule(isChatSpecific: peerId != nil))
+        if peerId == nil {
+            entries.append(.importAndroidRules)
+        }
         let rules = filters.rules.filter { $0.peerId == peerId }
         entries += rules.enumerated().map { .rule($0.offset, $0.element) }
         if let peerId {
@@ -166,6 +182,16 @@ public func ayuMessageFiltersController(context: AccountContext, peerId: Int64? 
     push = { [weak controller] child in
         controller?.push(child)
     }
+    var isImporting = false
+    importAndroidRules = { [weak controller] in
+        guard let controller, !isImporting else {
+            return
+        }
+        isImporting = true
+        presentAyuAndroidFilterImport(context: context, from: controller, finished: {
+            isImporting = false
+        })
+    }
     return controller
 }
 
@@ -180,7 +206,7 @@ private struct AyuMessageFilterPattern: Equatable {
     let caseInsensitive: Bool
 
     init?(_ rule: AyuMessageFilterRule) {
-        guard rule.isRegex, !rule.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard rule.isRegex, !rule.text.isEmpty else {
             return nil
         }
         self.text = rule.text
