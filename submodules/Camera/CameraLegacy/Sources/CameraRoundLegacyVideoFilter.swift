@@ -74,6 +74,7 @@ final class CameraRoundLegacyVideoFilter {
         self.lastAdditionalSourceImage = nil
     }
     
+    private let ayuEffects = AyuRoundEffectProcessor()
     private var lastMainSourceImage: CIImage?
     private var lastAdditionalSourceImage: CIImage?
     
@@ -123,6 +124,10 @@ final class CameraRoundLegacyVideoFilter {
             sourceImage = sourceImage.cropped(to: CGRect(x: 0.0, y: 0.0, width: sourceImage.extent.width, height: sourceImage.extent.width))
         }
         
+        if AyuRoundEffects.isEnabled(front: additional) {
+            sourceImage = self.ayuEffects.apply(to: sourceImage, front: additional, time: CACurrentMediaTime())
+        }
+
         if additional {
             self.lastAdditionalSourceImage = sourceImage
         } else {

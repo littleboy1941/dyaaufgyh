@@ -63,7 +63,7 @@ final class CameraOutput: NSObject {
             self.photoOutput.maxPhotoQualityPrioritization = .balanced
         }
         
-        self.videoOutput.alwaysDiscardsLateVideoFrames = false
+        self.videoOutput.alwaysDiscardsLateVideoFrames = use32BGRA && AyuRoundEffects.anyEnabled
         self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey: use32BGRA ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange] as [String : Any]
     }
     
@@ -542,6 +542,7 @@ final class CameraOutput: NSObject {
                         if let lastSampleTimestamp = self.lastSampleTimestamp, lastSampleTimestamp > presentationTime {
                         } else {
                             videoRecorder.appendSampleBuffer(processedSampleBuffer)
+                            self.ayuDeliverPreview(processedSampleBuffer)
                             self.lastSampleTimestamp = presentationTime
                         }
                     }
@@ -571,7 +572,8 @@ final class CameraOutput: NSObject {
                 let processedSampleBuffer = self.processRoundVideoSampleBuffer(sampleBuffer, additional: additional, transitionFactor: transitionFactor)
                 if let processedSampleBuffer {
                     videoRecorder.appendSampleBuffer(processedSampleBuffer)
-                } else {
+                    self.ayuDeliverPreview(processedSampleBuffer)
+                } else if !AyuRoundEffects.anyEnabled {
                     videoRecorder.appendSampleBuffer(sampleBuffer)
                 }
             }
@@ -598,6 +600,12 @@ final class CameraOutput: NSObject {
         }
     }
     
+    private func ayuDeliverPreview(_ sampleBuffer: CMSampleBuffer) {
+        if AyuRoundEffects.anyEnabled, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            AyuRoundEffects.deliverPreview(pixelBuffer)
+        }
+    }
+
     private func processRoundVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer, additional: Bool, transitionFactor: CGFloat) -> CMSampleBuffer? {
         guard let videoPixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer), let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer) else {
             return nil

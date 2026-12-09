@@ -1021,6 +1021,7 @@ public class VideoMessageCameraScreen: ViewController {
         
         fileprivate var mainPreviewView: CameraSimplePreviewView
         fileprivate var additionalPreviewView: CameraSimplePreviewView
+        private var ayuEffectPreviewView: AyuRoundEffectPreviewView?
         private var progressView: RecordingProgressView
         private let loadingView: LoadingEffectView
         
@@ -1080,8 +1081,9 @@ public class VideoMessageCameraScreen: ViewController {
             
             let experimentalSettings = self.context.sharedContext.immediateExperimentalUISettings
             let useModernVideoMessagePipeline = experimentalSettings.useModernVideoMessagePipeline ?? (self.context.getAppConfigValue("ios_killswitch_disable_neo_round_camera_v2") == nil)
+            let ayuEffectsEnabled = AyuRoundEffects.anyEnabled
             let mode: NeoCameraImpl.RoundVideoMode?
-            switch useModernVideoMessagePipeline ? experimentalSettings.videoMessageCameraMode : .legacy {
+            switch useModernVideoMessagePipeline && !ayuEffectsEnabled ? experimentalSettings.videoMessageCameraMode : .legacy {
             case .legacy:
                 mode = nil
             case .vga:
@@ -1159,6 +1161,11 @@ public class VideoMessageCameraScreen: ViewController {
             self.previewContainerContentView.addSubview(self.mainPreviewView)
             if isDualCameraEnabled {
                 self.previewContainerContentView.addSubview(self.additionalPreviewView)
+            }
+            if ayuEffectsEnabled {
+                let effectPreview = AyuRoundEffectPreviewView(frame: .zero)
+                self.previewContainerContentView.addSubview(effectPreview)
+                self.ayuEffectPreviewView = effectPreview
             }
             self.previewContainerContentView.addSubview(self.progressView)
             self.previewContainerContentView.addSubview(self.previewBlurView)
@@ -1341,7 +1348,7 @@ public class VideoMessageCameraScreen: ViewController {
         }
         
         private func animatePositionChange() {
-            if let snapshotView = self.mainPreviewView.snapshotView(afterScreenUpdates: false) {
+            if self.ayuEffectPreviewView == nil, let snapshotView = self.mainPreviewView.snapshotView(afterScreenUpdates: false) {
                 self.previewContainerContentView.insertSubview(snapshotView, belowSubview: self.progressView)
                 self.previewSnapshotView = snapshotView
                 
@@ -1778,6 +1785,7 @@ public class VideoMessageCameraScreen: ViewController {
                 self.mainPreviewView.frame = self.cameraState.position == .front ? additionalPreviewInnerFrame : previewInnerFrame
             }
             
+            self.ayuEffectPreviewView?.frame = previewBounds
             self.progressView.frame = previewBounds
             self.progressView.value = CGFloat(self.cameraState.duration / 60.0)
             

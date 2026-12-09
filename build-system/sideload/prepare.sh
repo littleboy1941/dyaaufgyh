@@ -9,7 +9,7 @@
 
 set -euo pipefail
 
-BUNDLE_ID="com.ayugram.client.baseline"
+BUNDLE_ID="com.ayugram.client.baseline.camera"
 # Fake team id; SideStore re-signs the app with the user's personal team anyway.
 TEAM_ID="C67CF9S4VU"
 OFFICIAL_BUNDLE_ID="ph.telegra.Telegraph"

@@ -1,4 +1,4 @@
-name: Build Telegram-iOS 13.5 baseline
+name: Build Goldagram 13.5 camera and storage
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ on:
         default: release
 
 concurrency:
-  group: build-telegram-ios-13-5-baseline
+  group: build-goldagram-13-5-camera
   cancel-in-progress: false
 
 jobs:
