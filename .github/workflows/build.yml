@@ -97,7 +97,7 @@ jobs:
         run: |
           cd /Users/Shared/telegram-ios
           if [[ "$ACCOUNT_LOGIN" == true ]]; then
-            if [[ "$BUILD_CONFIGURATION" != sideload || ! "$TELEGRAM_API_ID" =~ ^[0-9]+$ || ! "$TELEGRAM_API_HASH" =~ ^[0-9a-fA-F]{32}$ ]]; then
+            if [[ "$BUILD_CONFIGURATION" != sideload || -z "$TELEGRAM_API_ID" || -z "$TELEGRAM_API_HASH" ]]; then
               echo 'Account login requires sideload mode and both Telegram Actions secrets.' >&2
               exit 1
             fi
