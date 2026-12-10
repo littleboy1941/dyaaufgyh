@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       configuration:
-        description: 'sideload = separate bundle id with placeholder API values for launch testing, official = stock config'
+        description: 'sideload = separate bundle ID, official = stock config'
         type: choice
         options: [sideload, official]
         default: sideload
@@ -13,6 +13,10 @@ on:
         type: choice
         options: [debug, release]
         default: release
+      account_login:
+        description: 'Enable Telegram account login in the sideload build'
+        type: boolean
+        default: false
 
 concurrency:
   group: build-goldagram-13-5-camera
@@ -85,13 +89,23 @@ jobs:
       - name: Build
         timeout-minutes: 330
         env:
-          # This control build exercises startup only. Keep account credentials out of its cache.
-          TELEGRAM_API_ID: "1"
-          TELEGRAM_API_HASH: "00000000000000000000000000000000"
+          ACCOUNT_LOGIN: ${{ inputs.account_login }}
+          TELEGRAM_API_ID: ${{ inputs.account_login && secrets.TELEGRAM_API_ID || '' }}
+          TELEGRAM_API_HASH: ${{ inputs.account_login && secrets.TELEGRAM_API_HASH || '' }}
           BUILD_CONFIGURATION: ${{ inputs.configuration }}
           BUILD_MODE: ${{ inputs.mode }}
         run: |
           cd /Users/Shared/telegram-ios
+          if [[ "$ACCOUNT_LOGIN" == true ]]; then
+            if [[ "$BUILD_CONFIGURATION" != sideload || ! "$TELEGRAM_API_ID" =~ ^[0-9]+$ || ! "$TELEGRAM_API_HASH" =~ ^[0-9a-fA-F]{32}$ ]]; then
+              echo 'Account login requires sideload mode and both Telegram Actions secrets.' >&2
+              exit 1
+            fi
+          else
+            export TELEGRAM_API_ID=1
+            export TELEGRAM_API_HASH=00000000000000000000000000000000
+          fi
+
           # History is shallow, so number builds by workflow run; the offset keeps
           # numbers above the first builds (3737).
           BUILD_NUMBER=$(( ${{ github.run_number }} + 4000 ))
@@ -197,7 +211,8 @@ jobs:
           fi
 
       - name: Save Bazel cache
-        if: always() && steps.cache-size.outputs.save == 'true'
+        # Login builds can embed the Telegram API configuration in Bazel output.
+        if: always() && !inputs.account_login && steps.cache-size.outputs.save == 'true'
         uses: actions/cache/save@v4
         with:
           path: /Users/Shared/bazel-disk-cache
