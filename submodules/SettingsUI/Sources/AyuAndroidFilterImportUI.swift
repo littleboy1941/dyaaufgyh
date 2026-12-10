@@ -123,17 +123,18 @@ func presentAyuAndroidFilterImport(context: AccountContext, from controller: Vie
 }
 
 private func ayuAndroidFilterImportPreview(context: AccountContext, imported: AyuAndroidFilterImport, selectedPeers: [Int64: EnginePeer]) -> Signal<(AyuAndroidFilterImportPreview, [Int64: EnginePeer]), NoError> {
-    let availablePeers = context.account.postbox.transaction { transaction -> [Int64: EnginePeer] in
-        selectedPeers.filter { transaction.getPeerChatListIndex($0.value.id) != nil }
-    }
-    return availablePeers
-    |> mapToSignal { availablePeers in
-        let peerIdsByDialogId = availablePeers.mapValues { $0.id.toInt64() }
-        return context.engine.data.get(TelegramEngine.EngineData.Item.Configuration.AyuFilters())
-        |> deliverOn(ayuFilterImportQueue)
-        |> map { filters in
-            (imported.preview(against: filters, peerIdsByDialogId: peerIdsByDialogId), availablePeers)
+    let chatIndices = EngineDataMap(selectedPeers.values.map { TelegramEngine.EngineData.Item.Messages.ChatListIndex(id: $0.id) })
+    return context.engine.data.get(TelegramEngine.EngineData.Item.Configuration.AyuFilters(), chatIndices)
+    |> deliverOn(ayuFilterImportQueue)
+    |> map { filters, indices in
+        let availablePeers = selectedPeers.filter { entry in
+            if let index = indices[entry.value.id] {
+                return index != nil
+            }
+            return false
         }
+        let peerIdsByDialogId = availablePeers.mapValues { $0.id.toInt64() }
+        return (imported.preview(against: filters, peerIdsByDialogId: peerIdsByDialogId), availablePeers)
     }
 }
 
@@ -290,14 +291,13 @@ private func ayuAndroidFilterMappingController(context: AccountContext, imported
                     return
                 }
                 picker.inProgress = true
-                let _ = (context.account.postbox.transaction { transaction in
-                    transaction.getPeerChatListIndex(peer.id) != nil
-                } |> deliverOnMainQueue).start(next: { [weak picker] existsInChatList in
+                let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Messages.ChatListIndex(id: peer.id))
+                |> deliverOnMainQueue).start(next: { [weak picker] chatListIndex in
                     guard let picker, picker.navigationController?.topViewController === picker else {
                         return
                     }
                     picker.inProgress = false
-                    guard existsInChatList else {
+                    guard chatListIndex != nil else {
                         presentAyuAndroidFilterMappingError(context: context, from: picker, text: "Выберите чат из списка уже открытых чатов.")
                         return
                     }
