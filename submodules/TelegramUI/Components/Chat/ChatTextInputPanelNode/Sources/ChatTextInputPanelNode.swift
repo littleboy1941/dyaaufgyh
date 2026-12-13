@@ -201,9 +201,14 @@ private func makeTextInputTheme(context: AccountContext, interfaceState: ChatPre
 /// also carries presentation-only fonts and colors on otherwise plain text.
 func ayuCanReplaceDraftSelection(in content: ChatInputContent, range: NSRange, text: String) -> Bool {
     let plain = content.plainText
+    // Converting an NSRange can yield a scalar boundary inside one Character.
+    // Only offer a replacement if both ends are actual cursor positions.
     guard range.location >= 0, range.location <= plain.utf16.count, range.length > 0,
-          range.length <= plain.utf16.count - range.location, !text.contains("\u{fffc}"),
-          let indices = Range(range, in: plain), plain[indices].utf8.elementsEqual(text.utf8) else { return false }
+          range.length <= plain.utf16.count - range.location, !text.unicodeScalars.contains("\u{fffc}"),
+          let indices = Range(range, in: plain),
+          plain.indices.contains(where: { $0 == indices.lowerBound }),
+          indices.upperBound == plain.endIndex || plain.indices.contains(where: { $0 == indices.upperBound }),
+          plain[indices].utf8.elementsEqual(text.utf8) else { return false }
 
     let selection = ChatInputSelection(nsRange: range, in: content)
     guard let first = selection.start.path.first?.blockIndex, let last = selection.end.path.first?.blockIndex,

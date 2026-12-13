@@ -89,6 +89,7 @@ jobs:
           xcrun simctl list runtimes
           df -h /
       - uses: actions/cache/restore@v4
+        id: restore
         with:
           path: /Users/Shared/goldagram-sim-cache
           key: goldagram-preflight-sim-${{ runner.arch }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}
@@ -133,7 +134,9 @@ jobs:
             if (( mb > 20 )); then echo 'save=true' >> "$GITHUB_OUTPUT"; fi
           fi
       - uses: actions/cache/save@v4
-        if: always() && !cancelled() && steps.size.outputs.save == 'true'
+        # A second full snapshot can evict the release cache. Keep a working base
+        # across small fixes. On a miss always save, including after a compile error.
+        if: always() && !cancelled() && steps.size.outputs.save == 'true' && (steps.restore.outputs.cache-matched-key == '' || contains(github.event.head_commit.message, '[refresh-sim-cache]'))
         with:
           path: /Users/Shared/goldagram-sim-cache
           key: goldagram-preflight-sim-${{ runner.arch }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}

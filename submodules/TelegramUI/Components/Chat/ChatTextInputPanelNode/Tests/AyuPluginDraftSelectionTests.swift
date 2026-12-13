@@ -41,6 +41,23 @@ final class AyuPluginDraftSelectionTests: XCTestCase {
         XCTAssertFalse(allowed(NSRange(location: 1, length: Int.max), "x"))
     }
 
+    func testSelectionCannotDetachAccentsOrSplitEmojiAcrossRuns() {
+        for (base, suffix) in [("a", "\u{301}"), ("👍", "🏽"), ("👩", "\u{200d}💻"), ("🇨", "🇦")] {
+            let content = ChatInputContent(blocks: [
+                .paragraph(.init(runs: [.init(text: "x" + base), .init(text: suffix)]))
+            ])
+            func allowed(_ start: Int, _ text: String) -> Bool {
+                return ayuCanReplaceDraftSelection(in: content, range: NSRange(location: start, length: text.utf16.count), text: text)
+            }
+            XCTAssertTrue(allowed(1, base + suffix))
+            XCTAssertFalse(allowed(1, base))
+            XCTAssertFalse(allowed(1 + base.utf16.count, suffix))
+        }
+        let object = "\u{fffc}\u{301}"
+        let content = ChatInputContent(blocks: [.paragraph(.init(runs: [.init(text: object)]))])
+        XCTAssertFalse(ayuCanReplaceDraftSelection(in: content, range: NSRange(location: 0, length: 2), text: object))
+    }
+
     func testMultiParagraphSelectionCannotFlattenBlocks() {
         let both = NSRange(location: 0, length: 3)
         XCTAssertTrue(ayuCanReplaceDraftSelection(in: .init(blocks: [
