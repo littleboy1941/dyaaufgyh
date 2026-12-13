@@ -17,6 +17,7 @@ sync = sources / "SyncCore"
 tests = modules / "TelegramCore/Tests"
 sql = modules / "sqlcipher"
 root = Path(sys.argv[1]).resolve()
+simulator = sys.argv[2:] == ["--simulator"]
 postbox = root / "Sources/Postbox"
 core = root / "Sources/TelegramCore"
 suite = root / "Tests/ArchiveTests"
@@ -80,7 +81,8 @@ support += replace_once(span(reaction, "public struct MessageReaction:", "      
                         "Equatable, PostboxCoding, Codable", "Equatable, Codable").replace(
                             "Hashable, Comparable, Codable, PostboxCoding", "Hashable, Codable")
 support += "    }\n" + span(reaction, "    public var value: Reaction", "    public init(decoder:") + "}\n"
-support += block(load(settings / "AyuMessageFilters.swift"), "public enum AyuFilterMessageType:")
+if not simulator:
+    support += block(load(settings / "AyuMessageFilters.swift"), "public enum AyuFilterMessageType:")
 archive = load(settings / "AyuDeletedMessageArchive.swift")
 support += span(archive, "public struct AyuArchivedFile:", "    // Enumerating old 4033 rows") + "}\n"
 support += span(archive, "struct AyuArchivedSearchMetadata:", "    init(_ message: EngineMessage)") + "}\n"
@@ -117,7 +119,7 @@ write(db / "include/module.modulemap", 'module sqlcipher { header "sqlite3.h" ex
 flags = re.findall(r'^\s*"(-[DW][^"]+)",', load(sql / "BUILD"), re.M)
 if "-DSQLITE_HAS_CODEC=1" not in flags or "-DSQLCIPHER_CRYPTO_CC=1" not in flags:
     raise ValueError("Check sqlcipher/BUILD before testing")
-write(root / "Package.swift", """// swift-tools-version: 5.9
+manifest = """// swift-tools-version: 5.9
 import PackageDescription
 let package = Package(
     name: "RoomArchiveCheck",
@@ -131,4 +133,28 @@ let package = Package(
                     resources: [.process("Fixtures")])
     ]
 )
-""" % json.dumps(flags))
+""" % json.dumps(flags)
+if simulator:
+    extras = ["SettingsUI", "ChatTextInputPanelNode", "NewsFeedSupport", "ChatListV2Model"]
+    models = ["TelegramCore", *extras]
+    deps = [*models, "Postbox", "sqlcipher"]
+    manifest = manifest[:manifest.index("let package")] + f'''let package = Package(
+    name: "AyuPreflight",
+    platforms: [.iOS(.v15)],
+    products: [.library(name: "AyuPreflight", targets: {json.dumps(models)})],
+    targets: [
+        .target(name: "sqlcipher", cSettings: [.unsafeFlags({json.dumps(flags)})],
+                linkerSettings: [.linkedFramework("Foundation"), .linkedFramework("Security")]),
+        .target(name: "AyuRegex", linkerSettings: [.linkedLibrary("icucore")]),
+        .target(name: "Postbox"),
+        .target(name: "TelegramCore", dependencies: ["Postbox", "sqlcipher", "AyuRegex"]),
+        .target(name: "SettingsUI", dependencies: ["TelegramCore"]),
+        .target(name: "ChatTextInputPanelNode"),
+        .target(name: "NewsFeedSupport"),
+        .target(name: "ChatListV2Model"),
+        .testTarget(name: "AyuPreflightTests", dependencies: {json.dumps(deps)},
+                    path: "Tests", resources: [.process("ArchiveTests/Fixtures")])
+    ]
+)
+'''
+write(root / "Package.swift", manifest)

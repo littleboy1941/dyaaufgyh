@@ -53,6 +53,9 @@ jobs:
       - name: Typecheck iPhone modules and run isolated XCTest suites
         if: always() && !cancelled()
         run: bash tools/ayu-preflight/isolated.sh
+      - name: Run isolated XCTest suites on iPhone Simulator
+        if: "!cancelled() && contains(github.event.head_commit.message, '[simulator]')"
+        run: bash tools/ayu-preflight/simulator.sh
 
   ios:
     if: contains(github.event.head_commit.message, '[modules]')

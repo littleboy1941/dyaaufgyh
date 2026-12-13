@@ -3,15 +3,22 @@
 # unmodified production files. No signing, dependencies, app or simulator.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-work=$(mktemp -d "${TMPDIR:-/tmp}/ayu-isolated.XXXXXXXX")
-trap 'rm -rf -- "$work"' EXIT
-ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+stage=${1:-}
+if [[ -z "$stage" ]]; then
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ayu-isolated.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+else
+    work=$stage
+    [[ -f "$work/Package.swift" ]]
+fi
 components=submodules/TelegramUI/Components
 failed=""
 
 check_module() {
     local module=$1
     local pkg="$work/$module"
+    if [[ -n "$stage" ]]; then pkg=$stage; fi
     local src="$pkg/Sources/$module"
     local tests="$pkg/Tests/${module}Tests"
     shift
@@ -23,6 +30,7 @@ check_module() {
             *) echo "Unknown input $path" >&2; exit 1 ;;
         esac
     done
+    if [[ -n "$stage" ]]; then return 0; fi
 
     cat > "$pkg/Package.swift" <<EOF
 // swift-tools-version: 5.9

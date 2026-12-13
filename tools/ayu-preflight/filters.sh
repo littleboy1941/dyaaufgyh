@@ -1,13 +1,15 @@
 #!/bin/bash
 set -euo pipefail
-dir=$(mktemp -d)
-cp submodules/AyuRegex/PublicHeaders/AyuRegex.h "$dir/"
-echo 'module AyuRegex { header "AyuRegex.h" export * }' > "$dir/module.modulemap"
 files=(submodules/TelegramCore/Sources/Settings/AyuMessageFilters.swift
        submodules/TelegramCore/Sources/Settings/AyuAndroidFilterImport.swift
        tools/ayu-message-filter-check/main.swift)
-flags=(-std=c11 -O2 -Wall -Wextra -Werror -I "$dir")
 source_file=submodules/AyuRegex/Sources/AyuRegex.c
+header=submodules/AyuRegex/PublicHeaders/AyuRegex.h
+if [[ -z "${1:-}" ]]; then
+dir=$(mktemp -d)
+cp "$header" "$dir/"
+echo 'module AyuRegex { header "AyuRegex.h" export * }' > "$dir/module.modulemap"
+flags=(-std=c11 -O2 -Wall -Wextra -Werror -I "$dir")
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -isysroot "$sdk" \
   "${flags[@]}" -dynamiclib "$source_file" -licucore -o "$dir/libAyuRegex.dylib"
@@ -21,9 +23,13 @@ xcrun --sdk macosx swiftc -I "$dir" "$dir/AyuRegex.o" -licucore \
 
 # Run the same XCTest methods as the app targets for model-only behavior.
 pkg="$dir/filter-tests"
+else
+    pkg=$1
+    [[ -f "$pkg/Package.swift" ]]
+fi
 mkdir -p "$pkg"/{Sources/{AyuRegex/include,TelegramCore,SettingsUI},Tests/FilterTests}
 cp "$source_file" "$pkg/Sources/AyuRegex/"
-cp "$dir/AyuRegex.h" "$pkg/Sources/AyuRegex/include/"
+cp "$header" "$pkg/Sources/AyuRegex/include/"
 cp "${files[0]}" "${files[1]}" "$pkg/Sources/TelegramCore/"
 cp submodules/TelegramCore/Tests/AyuAndroidFilterImportTests.swift \
    submodules/SettingsUI/Tests/AyuFilterBatchTests.swift "$pkg/Tests/FilterTests/"
@@ -47,6 +53,7 @@ for name in ("ayuFilterClipboardLink", "ayuFilterPublicationRequest", "ayuPublis
     body += "\n" + exchange[start:exchange.index("\n}", start)+2] + "\n"
 (root/"Sources/SettingsUI/Batch.swift").write_text("import Foundation\nimport TelegramCore\n"+body)
 PY
+if [[ -n "${1:-}" ]]; then exit 0; fi
 cat > "$pkg/Package.swift" <<'EOF'
 // swift-tools-version: 5.9
 import PackageDescription
