@@ -170,8 +170,8 @@ extension ProfileSnapshot {
 
         var members: ProfileGroupMembers = .unknown
         switch data.members {
-        case let .shortList(_, list):
-            members = .short(list.map { $0.id.toInt64() })
+        case .shortList:
+            members = .short((data.displayedShortMembers ?? []).map { $0.id.toInt64() })
         case .longList:
             members = .long
         case .none:

@@ -259,5 +259,30 @@ public func stringForMessageTimestampStatus(
         }
     }
     
+    if associatedData.ayuShowForwardsCount, message.id.namespace == Namespaces.Message.Cloud,
+       !associatedData.isForwardOptionsPreview,
+       let forwards = message.attributes.first(where: { $0 is ForwardCountMessageAttribute }) as? ForwardCountMessageAttribute,
+       forwards.count > 0 {
+        let count = compactNumericCountString(forwards.count, decimalSeparator: dateTimeFormat.decimalSeparator)
+        dateText = "↗︎\(count) \(dateText)"
+    }
+
+    if message.id.namespace == Namespaces.Message.Cloud,
+       message.id.peerId.namespace != Namespaces.Peer.SecretChat,
+       !associatedData.isCopyProtectionEnabled {
+        let localMessage = message._asMessage()
+        if localMessage.ayuDeletedDate != nil,
+           !localMessage.isCopyProtected(),
+           !localMessage.isEphemeral,
+           !localMessage.containsSecretMedia,
+           localMessage.minAutoremoveOrClearTimeout == nil {
+            let mark = associatedData.ayuDeletedAppearance.mark
+            let symbol = mark == .legacy ? "🗑" : mark.symbol
+            if !symbol.isEmpty {
+                dateText = "\(symbol) \(dateText)"
+            }
+        }
+    }
+
     return dateText
 }

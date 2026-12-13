@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import AsyncDisplayKit
 import TelegramCore
+import SettingsUI
 import AccountContext
 import ChatPresentationInterfaceState
 import ChatInputPanelNode
@@ -509,6 +510,7 @@ func inputPanelForChatPresentationIntefaceState(_ chatPresentationInterfaceState
                     panel.isAIEnabled = true
                 }
                 panel.textInputAccessoryPanel = textInputAccessoryPanel
+                panel.ayuDraftPlugin = ayuSelectedDraftPlugin
                 panel.textInputContextPanel = textInputContextPanel
                 panel.chatControllerInteraction = chatControllerInteraction
                 panel.interfaceInteraction = interfaceInteraction

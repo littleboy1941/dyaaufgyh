@@ -13,6 +13,8 @@ import AppBundle
 import LocalizedPeerData
 import TooltipUI
 import TelegramNotices
+import SaveToCameraRoll
+import SaveProgressScreen
 
 private func galleryMediaForMedia(media: Media) -> Media? {
     if let media = media as? TelegramMediaImage {
@@ -157,6 +159,9 @@ public final class SecretMediaPreviewController: ViewController {
     
     private let disposable = MetaDisposable()
     private let markMessageAsConsumedDisposable = MetaDisposable()
+    private let ayuExportDisposable = MetaDisposable()
+    private weak var ayuExportScreen: SaveProgressScreen?
+    private var ayuOptions = AyuMediaOptions()
     
     private var controllerNode: SecretMediaPreviewControllerNode {
         return self.displayNode as! SecretMediaPreviewControllerNode
@@ -190,6 +195,15 @@ public final class SecretMediaPreviewController: ViewController {
         
         let backItem = UIBarButtonItem(backButtonAppearanceWithTitle: presentationData.strings.Common_Back, target: self, action: #selector(self.donePressed))
         self.navigationItem.leftBarButtonItem = backItem
+
+        self.centralItemAttributesDisposable.add((context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> map { AyuMediaOptions(settings: $0) }
+        |> distinctUntilChanged
+        |> deliverOnMainQueue).start(next: { [weak self] options in
+            guard let self else { return }
+            self.ayuOptions = options
+            self.ayuUpdateExport()
+        }))
         
         self.statusBar.statusBarStyle = .White
         
@@ -228,6 +242,7 @@ public final class SecretMediaPreviewController: ViewController {
     deinit {
         self.disposable.dispose()
         self.markMessageAsConsumedDisposable.dispose()
+        self.ayuExportDisposable.dispose()
         if let hiddenMediaManagerIndex = self.hiddenMediaManagerIndex {
             self.context.sharedContext.mediaManager.galleryHiddenMediaManager.removeSource(hiddenMediaManagerIndex)
         }
@@ -423,8 +438,10 @@ public final class SecretMediaPreviewController: ViewController {
             |> deliverOnMainQueue).start(next: { [weak self] _ in
                 if let strongSelf = self, strongSelf.traceVisibility() {
                     if strongSelf.messageId.peerId.namespace == Namespaces.Peer.CloudUser {
+                        if strongSelf.ayuOptions.dontNotifyScreenshots { return }
                         let _ = enqueueMessages(account: strongSelf.context.account, peerId: strongSelf.messageId.peerId, messages: [.message(text: "", attributes: [], inlineStickers: [:], mediaReference: .standalone(media: TelegramMediaAction(action: TelegramMediaActionType.historyScreenshot)), threadId: nil, replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])]).start()
                     } else if strongSelf.messageId.peerId.namespace == Namespaces.Peer.SecretChat {
+                        if strongSelf.ayuOptions.dontNotifyScreenshotsInSecretChats { return }
                         let _ = strongSelf.context.engine.messages.addSecretChatMessageScreenshot(peerId: strongSelf.messageId.peerId).start()
                     }
                 }
@@ -471,6 +488,7 @@ public final class SecretMediaPreviewController: ViewController {
     }
     
     private func dismiss(forceAway: Bool) {
+        self.ayuCancelExport()
         self.dismissAllTooltips()
         
         var animatedOutNode = true
@@ -500,6 +518,7 @@ public final class SecretMediaPreviewController: ViewController {
     }
     
     private func applyMessageView() {
+        self.ayuUpdateExport()
         var message: Message?
         if let messageView = self.messageView, let m = messageView.message {
             message = m
@@ -599,6 +618,65 @@ public final class SecretMediaPreviewController: ViewController {
         }
     }
     
+    private func ayuExportReference() -> AnyMediaReference? {
+        guard let message = self.messageView?.message, message.id == self.messageId,
+              !self.currentMessageIsDismissed, self.ayuOptions.permitsManualExport(message),
+              let media = mediaForMessage(message: message),
+              media is TelegramMediaImage || (media as? TelegramMediaFile)?.isVideo == true else {
+            return nil
+        }
+        return .message(message: MessageReference(message), media: media)
+    }
+
+    private func ayuCancelExport() {
+        self.ayuExportDisposable.set(nil)
+        self.ayuExportScreen?.dismiss()
+        self.ayuExportScreen = nil
+    }
+
+    private func ayuUpdateExport() {
+        guard self.ayuExportReference() != nil else {
+            self.ayuCancelExport()
+            self.navigationItem.rightBarButtonItem = nil
+            return
+        }
+        if self.navigationItem.rightBarButtonItem == nil {
+            self.navigationItem.rightBarButtonItem = UIBarButtonItem(title: self.presentationData.strings.Common_Save, style: .plain, target: self, action: #selector(self.ayuExportPressed))
+        }
+        self.navigationItem.rightBarButtonItem?.isEnabled = self.ayuExportScreen == nil
+    }
+
+    @objc private func ayuExportPressed() {
+        guard self.ayuExportScreen == nil, let reference = self.ayuExportReference() else { return }
+        let screen = SaveProgressScreen(context: self.context, content: .progress(self.presentationData.strings.Story_TooltipSaving, 0.0))
+        self.ayuExportScreen = screen
+        self.ayuUpdateExport()
+        screen.cancelled = { [weak self, weak screen] in
+            guard let self, let screen, self.ayuExportScreen === screen else { return }
+            self.ayuExportDisposable.set(nil)
+            self.ayuExportScreen = nil
+            self.ayuUpdateExport()
+        }
+        self.present(screen, in: .current)
+        self.ayuExportDisposable.set((ayuSaveToCameraRoll(context: self.context, userLocation: .peer(self.messageId.peerId), mediaReference: reference)
+        |> deliverOnMainQueue).start(next: { [weak self, weak screen] value in
+            guard let self, let screen, self.ayuExportScreen === screen else { return }
+            screen.content = .progress(self.presentationData.strings.Story_TooltipSaving, value)
+        }, error: { [weak self, weak screen] error in
+            guard let self, let screen, self.ayuExportScreen === screen else { return }
+            self.ayuCancelExport()
+            self.ayuUpdateExport()
+            if case .saveFailed = error {
+                self.present(standardTextAlertController(theme: AlertControllerTheme(presentationData: self.presentationData), title: nil, text: "Не удалось сохранить файл в «Фото».", actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {})]), in: .window(.root))
+            }
+        }, completed: { [weak self, weak screen] in
+            guard let self, let screen, self.ayuExportScreen === screen else { return }
+            screen.content = .completion(self.presentationData.strings.Story_TooltipSaved)
+            self.ayuExportScreen = nil
+            self.ayuUpdateExport()
+        }))
+    }
+
     private func dismissAllTooltips() {
         if let tooltipController = self.tooltipController {
             self.tooltipController = nil

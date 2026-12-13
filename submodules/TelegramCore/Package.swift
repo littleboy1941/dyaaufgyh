@@ -18,6 +18,7 @@ let package = Package(
         .package(name: "FlatBuffers", path: "./FlatBuffers"),
         .package(name: "FlatSerialization", path: "./FlatSerialization"),
         .package(name: "Postbox", path: "../Postbox"),
+        .package(name: "sqlcipher", path: "../sqlcipher"),
         .package(name: "SSignalKit", path: "../SSignalKit"),
         .package(name: "MtProtoKit", path: "../MtProtoKit"),
         .package(name: "WebProxyTransport", path: "../WebProxyTransport"),
@@ -38,6 +39,7 @@ let package = Package(
         .target(
             name: "TelegramCore",
             dependencies: [.product(name: "Postbox", package: "Postbox", condition: nil),
+                           .product(name: "sqlcipher", package: "sqlcipher", condition: nil),
                             .product(name: "SwiftSignalKit", package: "SSignalKit", condition: nil),
                             .product(name: "MtProtoKit", package: "MtProtoKit", condition: nil),
                            .product(name: "WebProxyTransport", package: "WebProxyTransport", condition: nil),
@@ -60,7 +62,7 @@ let package = Package(
             ]),
         .testTarget(
             name: "TelegramCoreTests",
-            dependencies: ["TelegramCore"],
+            dependencies: ["TelegramCore", .product(name: "sqlcipher", package: "sqlcipher")],
             path: "Tests",
             swiftSettings: [
                 .define("TELEGRAM_NEWS_FEED_API"),

@@ -586,9 +586,10 @@ final class ChatSendMessageContextScreenComponent: Component {
                 if !reminders {
                     items.append(.action(ContextMenuActionItem(
                         id: AnyHashable("silent"),
-                        text: environment.strings.Conversation_SendMessage_SendSilently,
+                        text: sendMessage.sendWithSound == nil ? environment.strings.Conversation_SendMessage_SendSilently : (environment.strings.baseLanguageCode == "ru" ? "Отправить со звуком" : "Send With Sound"),
                         icon: { theme in
-                            return generateTintedImage(image: UIImage(bundleImageName: "Chat/Input/Menu/SilentIcon"), color: theme.contextMenu.primaryColor)
+                            let image = sendMessage.sendWithSound == nil ? UIImage(bundleImageName: "Chat/Input/Menu/SilentIcon") : UIImage(systemName: "bell")
+                            return generateTintedImage(image: image, color: theme.contextMenu.primaryColor)
                         }, action: { [weak self] _, _ in
                             guard let self, let component = self.component else {
                                 return
@@ -600,7 +601,11 @@ final class ChatSendMessageContextScreenComponent: Component {
                                 textIsAboveMedia: self.mediaCaptionIsAbove
                             )
                             
-                            component.sendMessage(.silently, sendParameters)
+                            if let sendWithSound = sendMessage.sendWithSound {
+                                sendWithSound(sendParameters)
+                            } else {
+                                component.sendMessage(.silently, sendParameters)
+                            }
                             self.environment?.controller()?.dismiss()
                         }
                     )))

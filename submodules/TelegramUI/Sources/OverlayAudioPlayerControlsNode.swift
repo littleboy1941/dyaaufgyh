@@ -146,6 +146,10 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     private let source: ChatHistoryListSource
     
     private let backgroundNode: ASImageNode
+    private let ayuGradient = CAGradientLayer()
+    private var ayuBackgroundEnabled = false
+    private var ayuBackgroundColor: UIColor?
+    private var ayuBackgroundDisposable: Disposable?
     
     let albumArtNode: TransformImageNode
     private let titleNode: TextNode
@@ -317,6 +321,11 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         super.init()
         
         self.addSubnode(self.backgroundNode)
+        self.albumArtNode.imageUpdated = { [weak self] image in
+            guard let self else { return }
+            self.ayuBackgroundColor = image.flatMap { $0.cgImage == nil ? nil : averageColor(from: $0) }
+            self.ayuUpdatePlayerGradient()
+        }
                 
         self.addSubnode(self.albumArtNode)
         //self.addSubnode(self.titleNode)
@@ -381,6 +390,8 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
             }
             if !areSharedMediaPlaylistItemIdsEqual(valueItemId, strongSelf.currentItemId) {
                 strongSelf.currentItemId = valueItemId
+                strongSelf.ayuBackgroundColor = nil
+                strongSelf.currentAlbumArtInitialized = false
                 strongSelf.scrubberNode.ignoreSeekId = nil
                 itemUpdated = true
             }
@@ -458,7 +469,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
             }
             strongSelf.updateScrubberAccessibility(position: nil)
             
-            if strongSelf.displayData != displayData {
+            if itemUpdated || strongSelf.displayData != displayData {
                 strongSelf.displayData = displayData
                           
                 if let (_, valueOrLoading, _) = value, case let .state(value) = valueOrLoading, let source = value.item.playbackData?.source {
@@ -490,6 +501,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
             if itemUpdated {
                 strongSelf.requestLayout?(.animated(duration: 0.2, curve: .easeInOut))
             }
+            strongSelf.ayuUpdatePlayerGradient()
         })
                 
         self.chapterDisposable = combineLatest(queue: Queue.mainQueue(), mappedStatus, self.chaptersPromise.get())
@@ -601,12 +613,28 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     }
     
     deinit {
+        self.ayuBackgroundDisposable?.dispose()
         self.statusDisposable?.dispose()
         self.chapterDisposable?.dispose()
     }
     
     override func didLoad() {
         super.didLoad()
+        self.ayuGradient.isHidden = true
+        self.ayuGradient.startPoint = CGPoint(x: 0.05, y: 0.0)
+        self.ayuGradient.endPoint = CGPoint(x: 0.95, y: 1.0)
+        self.ayuGradient.frame = self.backgroundNode.bounds
+        self.backgroundNode.layer.addSublayer(self.ayuGradient)
+        self.ayuBackgroundDisposable = (self.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> map { $0.dynamicPlayerBackground }
+        |> distinctUntilChanged
+        |> deliverOnMainQueue).startStrict(next: { [weak self] enabled in
+            self?.ayuBackgroundEnabled = enabled
+            self?.ayuUpdatePlayerGradient()
+        })
+        for name in [UIAccessibility.reduceMotionStatusDidChangeNotification, Notification.Name.NSProcessInfoPowerStateDidChange, UIApplication.didBecomeActiveNotification, UIApplication.didEnterBackgroundNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(self.ayuPowerStateChanged(_:)), name: name, object: nil)
+        }
         
         self.albumArtNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.albumArtTap(_:))))
         
@@ -850,6 +878,40 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         }
     }
     
+    @objc private func ayuPowerStateChanged(_ notification: Notification) {
+        self.ayuUpdatePlayerGradient()
+    }
+
+    private func ayuUpdatePlayerGradient() {
+        guard self.ayuBackgroundEnabled, let data = self.displayData, case .music = data else {
+            self.ayuGradient.isHidden = true
+            self.ayuGradient.removeAnimation(forKey: "ayuMotion")
+            return
+        }
+        let color = self.ayuBackgroundColor ?? self.presentationData.theme.list.itemAccentColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        self.ayuGradient.isHidden = false
+        self.ayuGradient.colors = [color.withAlphaComponent(0.27).cgColor, color.withAlphaComponent(0.035).cgColor, color.withAlphaComponent(0.16).cgColor]
+        self.ayuGradient.locations = [0, 0.5, 1]
+        CATransaction.commit()
+        guard self.currentIsPaused == false, UIApplication.shared.applicationState == .active,
+              !UIAccessibility.isReduceMotionEnabled, !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            self.ayuGradient.removeAnimation(forKey: "ayuMotion")
+            return
+        }
+        if self.ayuGradient.animation(forKey: "ayuMotion") == nil {
+            let animation = CABasicAnimation(keyPath: "locations")
+            animation.fromValue = [0.0, 0.24, 1.0]
+            animation.toValue = [0.0, 0.76, 1.0]
+            animation.duration = 7.0
+            animation.autoreverses = true
+            animation.repeatCount = .infinity
+            animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            self.ayuGradient.add(animation, forKey: "ayuMotion")
+        }
+    }
+
     private func updatePlayPauseButton(paused: Bool, animated: Bool) {
         self.playPauseIconNode.customColor = self.presentationData.theme.list.itemPrimaryTextColor
         self.playPauseButton.accessibilityLabel = paused ? self.presentationData.strings.VoiceOver_Media_PlaybackPlay : self.presentationData.strings.VoiceOver_Media_PlaybackPause
@@ -987,6 +1049,10 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         transition.updateFrame(node: self.rateButton, frame: CGRect(origin: CGPoint(x: width - sideInset - rightInset - rateRightOffset - 38.0, y: scrubberVerticalOrigin + 10.0 + rightLabelVerticalOffset - 6.0 + UIScreenPixel), size: CGSize(width: 24.0, height: 44.0)))
         
         transition.updateFrame(node: self.backgroundNode, frame: CGRect(origin: CGPoint(x: 0.0, y: -8.0), size: CGSize(width: width, height: finalPanelHeight + 8.0)))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        self.ayuGradient.frame = self.backgroundNode.bounds
+        CATransaction.commit()
         
         let buttonSize = CGSize(width: 64.0, height: 64.0)
         let buttonsWidth = min(width - leftInset - rightInset - sideButtonsInset * 2.0, 320.0)

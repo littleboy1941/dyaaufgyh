@@ -248,6 +248,10 @@ public extension TelegramEngine {
             return _internal_applyMaxReadIndexInteractively(postbox: self.account.postbox, stateManager: self.account.stateManager, index: index)
         }
 
+        public func applyMaxReadIndexAutomatically(index: MessageIndex) -> Signal<Void, NoError> {
+            return _internal_applyMaxReadIndexInteractively(postbox: self.account.postbox, stateManager: self.account.stateManager, index: index, automaticAccountPeerId: self.account.peerId)
+        }
+
         /// For callers holding only a message id, such as a notification action or a Siri
         /// intent. Prefer `applyMaxReadIndexInteractively(index:)` wherever a real
         /// `MessageIndex` is at hand: a made-up index is wrong for an index-based read
@@ -255,6 +259,12 @@ public extension TelegramEngine {
         /// is not for a secret chat, where reading is destructive and irreversible.
         public func applyMaxReadMessageIdInteractively(messageId: MessageId) -> Signal<Bool, NoError> {
             return _internal_applyMaxReadMessageIdInteractively(postbox: self.account.postbox, stateManager: self.account.stateManager, messageId: messageId)
+        }
+
+        /// A notification reply is not a request to mark the chat read. In ghost mode
+        /// the normal delivery acknowledgement handles an opted-in read on interaction.
+        public func applyMaxReadMessageIdAutomatically(messageId: MessageId) -> Signal<Bool, NoError> {
+            return _internal_applyMaxReadMessageIdInteractively(postbox: self.account.postbox, stateManager: self.account.stateManager, messageId: messageId, automaticAccountPeerId: self.account.peerId)
         }
 
         public func sendScheduledMessageNowInteractively(messageId: MessageId) -> Signal<Never, NoError> {
@@ -459,7 +469,7 @@ public extension TelegramEngine {
         }
 
         public func installInteractiveReadMessagesAction(peerId: PeerId, threadId: Int64?) -> Disposable {
-            return _internal_installInteractiveReadMessagesAction(postbox: self.account.postbox, stateManager: self.account.stateManager, peerId: peerId, threadId: threadId)
+            return _internal_installInteractiveReadMessagesAction(postbox: self.account.postbox, stateManager: self.account.stateManager, accountPeerId: self.account.peerId, peerId: peerId, threadId: threadId)
         }
         
         public func installInteractiveReadReactionsAction(peerId: PeerId, getVisibleRange: @escaping () -> VisibleMessageRange?, didReadReactionsInMessages: @escaping ([MessageId: [ReactionsMessageAttribute.RecentPeer]]) -> Void) -> Disposable {

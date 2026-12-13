@@ -6,6 +6,7 @@ import SwiftSignalKit
 import TelegramCore
 import TelegramPresentationData
 import AccountContext
+import SettingsUI
 
 final class ChatSearchResultsController: ViewController {
     private var controllerNode: ChatSearchResultsControllerNode {
@@ -15,21 +16,25 @@ final class ChatSearchResultsController: ViewController {
     private let context: AccountContext
     private var presentationData: PresentationData
     private let location: SearchMessagesLocation
+    private let chatLocation: ChatLocation
+    private let archiveIndex: AyuArchiveSearchIndex?
     private let searchQuery: String
     private let searchResult: SearchMessagesResult
     private let searchState: SearchMessagesState
         
-    private let navigateToMessageIndex: (Int) -> Void
-    private let resultsUpdated: (SearchMessagesResult, SearchMessagesState) -> Void
+    private let navigateToMessageId: (EngineMessage.Id) -> Void
+    private let resultsUpdated: (SearchMessagesState, SearchMessagesResult, SearchMessagesState) -> Void
     
     private var presentationDataDisposable: Disposable?
     
-    init(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, location: SearchMessagesLocation, searchQuery: String, searchResult: SearchMessagesResult, searchState: SearchMessagesState, navigateToMessageIndex: @escaping (Int) -> Void, resultsUpdated: @escaping (SearchMessagesResult, SearchMessagesState) -> Void) {
+    init(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil, location: SearchMessagesLocation, chatLocation: ChatLocation, archiveIndex: AyuArchiveSearchIndex?, searchQuery: String, searchResult: SearchMessagesResult, searchState: SearchMessagesState, navigateToMessageId: @escaping (EngineMessage.Id) -> Void, resultsUpdated: @escaping (SearchMessagesState, SearchMessagesResult, SearchMessagesState) -> Void) {
         self.context = context
         self.presentationData = updatedPresentationData?.initial ?? context.sharedContext.currentPresentationData.with { $0 }
         self.location = location
+        self.chatLocation = chatLocation
+        self.archiveIndex = archiveIndex
         self.searchQuery = searchQuery
-        self.navigateToMessageIndex = navigateToMessageIndex
+        self.navigateToMessageId = navigateToMessageId
         self.resultsUpdated = resultsUpdated
         self.searchResult = searchResult
         self.searchState = searchState
@@ -51,7 +56,7 @@ final class ChatSearchResultsController: ViewController {
         
         self.title = searchQuery
         self.navigationItem.leftBarButtonItem = UIBarButtonItem(customView: UIView())
-        self.navigationItem.rightBarButtonItem = UIBarButtonItem(title: "___done", style: .done, target: self, action: #selector(donePressed))
+        self.navigationItem.rightBarButtonItem = UIBarButtonItem(title: self.presentationData.strings.Common_Done, style: .done, target: self, action: #selector(donePressed))
     }
     
     required init(coder aDecoder: NSCoder) {
@@ -63,15 +68,19 @@ final class ChatSearchResultsController: ViewController {
     }
     
     override public func loadDisplayNode() {
-        self.displayNode = ChatSearchResultsControllerNode(context: self.context, location: self.location, searchQuery: self.searchQuery, searchResult: self.searchResult, searchState: self.searchState, presentInGlobalOverlay: { [weak self] c in
+        self.displayNode = ChatSearchResultsControllerNode(context: self.context, location: self.location, chatLocation: self.chatLocation, archiveIndex: self.archiveIndex, searchQuery: self.searchQuery, searchResult: self.searchResult, searchState: self.searchState, presentInGlobalOverlay: { [weak self] c in
             self?.presentInGlobalOverlay(c)
         })
-        self.controllerNode.resultSelected = { [weak self] messageIndex in
-            self?.navigateToMessageIndex(messageIndex)
+        self.controllerNode.resultSelected = { [weak self] messageId in
+            self?.navigateToMessageId(messageId)
             self?.dismiss()
         }
-        self.controllerNode.resultsUpdated = { [weak self] result, state in
-            self?.resultsUpdated(result, state)
+        self.controllerNode.resultsUpdated = { [weak self] cursor, result, state in
+            self?.resultsUpdated(cursor, result, state)
+        }
+        self.controllerNode.archiveSelected = { [weak self] id in
+            guard let self, self.archiveIndex != nil, self.chatLocation.ayuFilterPeerId == id.peerId else { return }
+            self.push(ayuDeletedMessagesController(context: self.context, peerId: id.peerId, initialQuery: self.searchQuery, focusId: id))
         }
     }
     

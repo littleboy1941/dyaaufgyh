@@ -85,6 +85,9 @@ public final class ChatMessageItemAssociatedData: Equatable {
     public let isParticipant: Bool
     public let invitedOn: Int32?
     public let ayuShowMessageSeconds: Bool
+    public let ayuShowForwardsCount: Bool
+    public let ayuDeletedAppearance: AyuDeletedAppearance
+    public let ayuOwnReplyAppearance: AyuOwnReplyAppearance?
     
     public init(
         automaticDownloadPeerType: MediaAutoDownloadPeerType,
@@ -132,7 +135,10 @@ public final class ChatMessageItemAssociatedData: Equatable {
         hidesShareButton: Bool = false,
         textLineSpacing: CGFloat? = nil,
         hostHandlesGestures: Bool = false,
-        ayuShowMessageSeconds: Bool = false
+        ayuShowMessageSeconds: Bool = false,
+        ayuShowForwardsCount: Bool = false,
+        ayuDeletedAppearance: AyuDeletedAppearance = AyuDeletedAppearance(),
+        ayuOwnReplyAppearance: AyuOwnReplyAppearance? = nil
     ) {
         self.automaticDownloadPeerType = automaticDownloadPeerType
         self.automaticDownloadPeerId = automaticDownloadPeerId
@@ -180,6 +186,9 @@ public final class ChatMessageItemAssociatedData: Equatable {
         self.isParticipant = isParticipant
         self.invitedOn = invitedOn
         self.ayuShowMessageSeconds = ayuShowMessageSeconds
+        self.ayuShowForwardsCount = ayuShowForwardsCount
+        self.ayuDeletedAppearance = ayuDeletedAppearance
+        self.ayuOwnReplyAppearance = ayuOwnReplyAppearance
     }
     
     public static func == (lhs: ChatMessageItemAssociatedData, rhs: ChatMessageItemAssociatedData) -> Bool {
@@ -306,7 +315,10 @@ public final class ChatMessageItemAssociatedData: Equatable {
         if lhs.invitedOn != rhs.invitedOn {
             return false
         }
-        if lhs.ayuShowMessageSeconds != rhs.ayuShowMessageSeconds {
+        if lhs.ayuShowMessageSeconds != rhs.ayuShowMessageSeconds || lhs.ayuShowForwardsCount != rhs.ayuShowForwardsCount || lhs.ayuDeletedAppearance != rhs.ayuDeletedAppearance {
+            return false
+        }
+        if lhs.ayuOwnReplyAppearance != rhs.ayuOwnReplyAppearance {
             return false
         }
         return true

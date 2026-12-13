@@ -511,6 +511,7 @@ private struct NotificationContent: CustomStringConvertible {
     var userInfo: [AnyHashable: Any] = [:]
     var attachments: [UNNotificationAttachment] = []
     var silent = false
+    var isAyuRedacted = false
     /// The account this notification was delivered to, set only while more than one is signed
     /// in (see `notificationRecipientAccountName`).
     var recipientAccountName: String?
@@ -529,6 +530,76 @@ private struct NotificationContent: CustomStringConvertible {
     
     init(isLockedMessage: String?) {
         self.isLockedMessage = isLockedMessage
+    }
+
+    mutating func redactAyuMessageIfNeeded(transaction: Transaction, message: Message, accountPeerId: PeerId, scope: AyuPushFilterScope) {
+        guard !self.isAyuRedacted, self.isLockedMessage == nil,
+              message.id.peerId != accountPeerId,
+              let peer = transaction.getPeer(message.id.peerId) else {
+            return
+        }
+
+        let isBroadcast: Bool
+        let isGroup: Bool
+        switch peer {
+        case let user as TelegramUser where user.restrictionInfo == nil:
+            if let cachedData = transaction.getPeerCachedData(peerId: peer.id) as? CachedUserData,
+               cachedData.flags.contains(.copyProtectionEnabled) || cachedData.flags.contains(.myCopyProtectionEnabled) {
+                return
+            }
+            isBroadcast = false
+            isGroup = false
+        case let group as TelegramGroup where group.membership == .Member && !group.flags.contains(.copyProtectionEnabled):
+            isBroadcast = false
+            isGroup = true
+        case let channel as TelegramChannel where channel.participationStatus == .member && channel.restrictionInfo == nil && !channel.flags.contains(.copyProtectionEnabled):
+            if (transaction.getPeerCachedData(peerId: peer.id) as? CachedChannelData)?.isNotAccessible == true {
+                return
+            }
+            if case .broadcast = channel.info {
+                isBroadcast = true
+                isGroup = false
+            } else {
+                isBroadcast = false
+                isGroup = true
+            }
+        default:
+            return
+        }
+
+        // A media push can show a localized description and an attachment even
+        // when there is no caption. Match stored messages, never the localized description.
+        let hasMedia = message.media.contains { !($0 is TelegramMediaWebpage) }
+        if !hasMedia {
+            let authorPrefixedText = isGroup ? message.author.map { $0.debugDisplayTitle + ": " + message.text } : nil
+            guard let body = self.body, !message.text.isEmpty, body == message.text || body == authorPrefixedText else {
+                return
+            }
+        }
+        guard let filters = transaction.getPreferencesEntry(key: PreferencesKeys.ayuMessageFilters)?.get(AyuMessageFilters.self),
+              filters.hasEnabledRules else {
+            return
+        }
+        guard ayuShouldHidePush(
+            message: EngineMessage(message),
+            scope: scope,
+            isForum: peer.isForum && !peer.isMonoForum,
+            isBroadcastChannel: isBroadcast,
+            filters: filters,
+            messageGroup: { transaction.getMessageGroup(message.id) }
+        ) else {
+            return
+        }
+
+        self.isAyuRedacted = true
+        self.subtitle = nil
+        // A push without a body must not gain text or revive a cleared notification.
+        if self.body?.isEmpty == false {
+            self.body = "Сообщение скрыто фильтром"
+        }
+        self.customEmoji.removeAll()
+        self.resolvedEmojiFiles.removeAll()
+        self.attachments.removeAll()
     }
 
     var description: String {
@@ -1136,7 +1207,7 @@ private final class NotificationServiceHandler {
 
                     enum Action {
                         case logout
-                        case poll(peerId: PeerId, content: NotificationContent, messageId: MessageId?, reportDelivery: Bool, enableInlineEmoji: Bool)
+                        case poll(peerId: PeerId, content: NotificationContent, messageId: MessageId?, reportDelivery: Bool, enableInlineEmoji: Bool, filterScope: AyuPushFilterScope?)
                         case pollStories(peerId: PeerId, content: NotificationContent, storyId: Int32, isReaction: Bool)
                         case deleteMessage([MessageId])
                         case readReactions([MessageId])
@@ -1158,7 +1229,7 @@ private final class NotificationServiceHandler {
                             action = .logout
                         case "MESSAGE_MUTED":
                             if let peerId = peerId {
-                                action = .poll(peerId: peerId, content: NotificationContent(isLockedMessage: nil), messageId: nil, reportDelivery: false, enableInlineEmoji: false)
+                                action = .poll(peerId: peerId, content: NotificationContent(isLockedMessage: nil), messageId: nil, reportDelivery: false, enableInlineEmoji: false, filterScope: nil)
                             }
                         case "MESSAGE_DELETED":
                             if let peerId = peerId {
@@ -1355,7 +1426,10 @@ private final class NotificationServiceHandler {
                                 if let _ = aps["_ddie"] {
                                     enableInlineEmoji = false
                                 }
-                                action = .poll(peerId: peerId, content: content, messageId: messageIdValue, reportDelivery: reportDelivery, enableInlineEmoji: enableInlineEmoji)
+                                let filterScope = ayuCanFilterPush(category: content.category, isReaction: isReaction)
+                                    ? AyuPushFilterScope(topicId: payloadJson["topic_id"], hasTopicTitle: payloadJson["topic_title"] != nil)
+                                    : nil
+                                action = .poll(peerId: peerId, content: content, messageId: messageIdValue, reportDelivery: reportDelivery, enableInlineEmoji: enableInlineEmoji, filterScope: filterScope)
 
                                 // Siri's announce flow asks the intents extension for the message
                                 // behind a delivered notification by the request identifier the
@@ -1506,7 +1580,7 @@ private final class NotificationServiceHandler {
                             let content = NotificationContent(isLockedMessage: nil)
                             updateCurrentContent(content)
                             completed()
-                        case let .poll(peerId, initialContent, messageId, reportDelivery, enableInlineEmoji):
+                        case let .poll(peerId, initialContent, messageId, reportDelivery, enableInlineEmoji, filterScope):
                             Logger.shared.log("NotificationService \(episode)", "Will poll")
                             if let stateManager = strongSelf.stateManager {
                                 let shouldKeepConnection = stateManager.network.shouldKeepConnection
@@ -1541,7 +1615,7 @@ private final class NotificationServiceHandler {
                                             return
                                         }
                                         
-                                        let mediaAttachment = notificationMediaAttachment(payloadMedia: mediaAttachment, message: storedMessage)
+                                        let mediaAttachment = notificationMediaAttachment(payloadMedia: mediaAttachment, message: storedMessage, isFiltered: content.isAyuRedacted)
 
                                         var fetchMediaSignal: Signal<Data?, NoError> = .single(nil)
                                         if let mediaAttachment {
@@ -2111,9 +2185,17 @@ private final class NotificationServiceHandler {
                                                     }
                                                 }
                                             }
+                                            if let filterScope, let message = transaction.getMessage(messageId) {
+                                                content.redactAyuMessageIfNeeded(transaction: transaction, message: message, accountPeerId: accountPeerId, scope: filterScope)
+                                            }
                                         }
 
                                         return (content, nil)
+                                    }
+                                    |> afterNext { value in
+                                        if value.0.isAyuRedacted {
+                                            updateCurrentContent(value.0)
+                                        }
                                     }
                                     |> then(
                                         pollSignal
@@ -2125,7 +2207,10 @@ private final class NotificationServiceHandler {
                                             var content = content
                                             
                                             let storedMessage = messageId.flatMap(transaction.getMessage)
-                                            if let message = storedMessage, !message.containsSecretMedia, !message.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute }) {
+                                            if let filterScope, let storedMessage {
+                                                content.redactAyuMessageIfNeeded(transaction: transaction, message: storedMessage, accountPeerId: accountPeerId, scope: filterScope)
+                                            }
+                                            if !content.isAyuRedacted, let message = storedMessage, !message.containsSecretMedia, !message.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute }) {
                                                 if enableInlineEmoji, let author = message.author {
                                                     let authorTitle = author.debugDisplayTitle
                                                     var needsPrefix = false
@@ -2161,6 +2246,11 @@ private final class NotificationServiceHandler {
                                             }
                                             
                                             return (content, storedMessage)
+                                        }
+                                    }
+                                    |> afterNext { value in
+                                        if value.0.isAyuRedacted {
+                                            updateCurrentContent(value.0)
                                         }
                                     }
                                 } else {

@@ -43,6 +43,8 @@ import AlertComponent
 import AlertHeaderComponent
 import LottieComponent
 
+private let ayuSearchFilterCompilationQueue = Queue(name: "Goldagram.SearchFilterCompilation", qos: .userInitiated)
+
 private func isIncludedCommunityContainer(_ peer: EnginePeer?, filter: ChatListNodePeersFilter) -> Bool {
     if filter.contains(.includeCommunities), case .community = peer {
         return true
@@ -465,6 +467,7 @@ public enum ChatListSearchEntryStableId: Hashable {
     case localPeerId(EnginePeer.Id)
     case globalPeerId(EnginePeer.Id)
     case messageId(EngineMessage.Id, ChatListSearchEntry.MessageSection)
+    case filteredMessageId(EngineMessage.Id, ChatListSearchEntry.MessageSection)
     case messagePlaceholder(Int32)
     case emptyMessagesFooter
     case addContact
@@ -528,7 +531,7 @@ public enum ChatListSearchEntry: Comparable, Identifiable {
     case adPeer(AdPeer, Int, PresentationTheme, PresentationStrings, PresentationPersonNameOrder, PresentationPersonNameOrder, ChatListSearchSectionExpandType, String?)
     case localPeer(EnginePeer, EnginePeer?, (Int32, Bool)?, Int, PresentationTheme, PresentationStrings, PresentationPersonNameOrder, PresentationPersonNameOrder, ChatListSearchSectionExpandType, PeerStoryStats?, Bool, Bool, ChatListSearchPeerDetails?)
     case globalPeer(FoundPeer, (Int32, Bool)?, Int, PresentationTheme, PresentationStrings, PresentationPersonNameOrder, PresentationPersonNameOrder, ChatListSearchSectionExpandType, PeerStoryStats?, Bool, String?)
-    case message(EngineMessage, EngineRenderedPeer, EnginePeerReadCounters?, EngineMessageHistoryThread.Info?, ChatListPresentationData, Int32, Bool?, Bool, MessageOrderingKey, (id: String, size: Int64, isFirstInList: Bool)?, MessageSection, Bool, PeerStoryStats?, Bool, TelegramSearchPeersScope)
+    case message(EngineMessage, EngineRenderedPeer, EnginePeerReadCounters?, EngineMessageHistoryThread.Info?, ChatListPresentationData, Int32, Bool?, Bool, MessageOrderingKey, (id: String, size: Int64, isFirstInList: Bool)?, MessageSection, Bool, PeerStoryStats?, Bool, TelegramSearchPeersScope, ayuFilterHidden: Bool = false)
     case messagePlaceholder(Int32, ChatListPresentationData, TelegramSearchPeersScope)
     case emptyMessagesFooter(ChatListPresentationData, TelegramSearchPeersScope, String?)
     case addContact(String, PresentationTheme, PresentationStrings)
@@ -545,8 +548,9 @@ public enum ChatListSearchEntry: Comparable, Identifiable {
             return .globalPeerId(peer.peer.id)
         case let .globalPeer(peer, _, _, _, _, _, _, _, _, _, _):
             return .globalPeerId(peer.peer.id)
-        case let .message(message, _, _, _, _, _, _, _, _, _, section, _, _, _, _):
-            return .messageId(message.id, section)
+        case let .message(message, _, _, _, _, _, _, _, _, _, section, _, _, _, _, hidden):
+            // Media tabs use a different node class for an ordinary row and a placeholder.
+            return hidden ? .filteredMessageId(message.id, section) : .messageId(message.id, section)
         case let .messagePlaceholder(index, _, _):
             return .messagePlaceholder(index)
         case .emptyMessagesFooter:
@@ -588,8 +592,11 @@ public enum ChatListSearchEntry: Comparable, Identifiable {
             } else {
                 return false
             }
-        case let .message(lhsMessage, lhsPeer, lhsCombinedPeerReadState, lhsThreadInfo, lhsPresentationData, lhsTotalCount, lhsSelected, lhsDisplayCustomHeader, lhsKey, lhsResourceId, lhsSection, lhsAllPaused, lhsStoryStats, lhsRequiresPremiumForMessaging, lhsSearchScope):
-            if case let .message(rhsMessage, rhsPeer, rhsCombinedPeerReadState, rhsThreadInfo, rhsPresentationData, rhsTotalCount, rhsSelected, rhsDisplayCustomHeader, rhsKey, rhsResourceId, rhsSection, rhsAllPaused, rhsStoryStats, rhsRequiresPremiumForMessaging, rhsSearchScope) = rhs {
+        case let .message(lhsMessage, lhsPeer, lhsCombinedPeerReadState, lhsThreadInfo, lhsPresentationData, lhsTotalCount, lhsSelected, lhsDisplayCustomHeader, lhsKey, lhsResourceId, lhsSection, lhsAllPaused, lhsStoryStats, lhsRequiresPremiumForMessaging, lhsSearchScope, lhsAyuFilterHidden):
+            if case let .message(rhsMessage, rhsPeer, rhsCombinedPeerReadState, rhsThreadInfo, rhsPresentationData, rhsTotalCount, rhsSelected, rhsDisplayCustomHeader, rhsKey, rhsResourceId, rhsSection, rhsAllPaused, rhsStoryStats, rhsRequiresPremiumForMessaging, rhsSearchScope, rhsAyuFilterHidden) = rhs {
+                if lhsAyuFilterHidden != rhsAyuFilterHidden {
+                    return false
+                }
                 if lhsMessage.id != rhsMessage.id {
                     return false
                 }
@@ -736,8 +743,8 @@ public enum ChatListSearchEntry: Comparable, Identifiable {
             case .message, .messagePlaceholder, .emptyMessagesFooter, .addContact:
                 return true
             }
-        case let .message(_, _, _, _, _, _, _, _, lhsKey, _, _, _, _, _, _):
-            if case let .message(_, _, _, _, _, _, _, _, rhsKey, _, _, _, _, _, _) = rhs {
+        case let .message(_, _, _, _, _, _, _, _, lhsKey, _, _, _, _, _, _, _):
+            if case let .message(_, _, _, _, _, _, _, _, rhsKey, _, _, _, _, _, _, _) = rhs {
                 return lhsKey < rhsKey
             } else if case .messagePlaceholder = rhs {
                 return true
@@ -1180,7 +1187,7 @@ public enum ChatListSearchEntry: Comparable, Identifiable {
                     }
                 }, adButtonAction: { _ in
                 })
-            case let .message(message, peer, readState, threadInfo, presentationData, _, selected, displayCustomHeader, orderingKey, _, section, allPaused, storyStats, requiresPremiumForMessaging, searchScope):
+            case let .message(message, peer, readState, threadInfo, presentationData, _, selected, displayCustomHeader, orderingKey, _, section, allPaused, storyStats, requiresPremiumForMessaging, searchScope, ayuFilterHidden):
                 let header: ChatListSearchItemHeader
                 switch orderingKey {
                 case .downloading:
@@ -1244,7 +1251,7 @@ public enum ChatListSearchEntry: Comparable, Identifiable {
                 } else if key == .downloads {
                     isMedia = true
                 }
-                if isMedia {
+                if isMedia && !ayuFilterHidden {
                     return ListMessageItem(presentationData: ChatPresentationData(theme: ChatPresentationThemeData(theme: presentationData.theme, wallpaper: .builtin(WallpaperSettings())), fontSize: presentationData.fontSize, strings: presentationData.strings, dateTimeFormat: presentationData.dateTimeFormat, nameDisplayOrder: presentationData.nameDisplayOrder, disableAnimations: true, largeEmoji: false, chatBubbleCorners: PresentationChatBubbleCorners(mainRadius: 0.0, auxiliaryRadius: 0.0, mergeBubbleCorners: false)), context: context, chatLocation: .peer(id: peer.peerId), interaction: listInteraction, message: message._asMessage(), selection: selection, displayHeader: enableHeaders && !displayCustomHeader, customHeader: key == .downloads ? header : nil, hintIsLink: tagMask == .webPage, isGlobalSearchResult: key != .downloads, isDownloadList: key == .downloads)
                 } else {
                     let index: EngineChatList.Item.Index
@@ -1271,7 +1278,7 @@ public enum ChatListSearchEntry: Comparable, Identifiable {
                             index = .chatList(EngineChatList.Item.Index.ChatList(pinningIndex: nil, messageIndex: message.index))
                         }
                     }
-                    return ChatListItem(presentationData: presentationData, context: context, chatListLocation: location, filterData: nil, index: index, content: .peer(ChatListItemContent.PeerData(
+                    let item = ChatListItem(presentationData: presentationData, context: context, chatListLocation: location, filterData: nil, index: index, content: .peer(ChatListItemContent.PeerData(
                         messages: [message],
                         peer: peer,
                         threadInfo: chatThreadInfo,
@@ -1306,6 +1313,10 @@ public enum ChatListSearchEntry: Comparable, Identifiable {
                         displayAsTopicList: false,
                         tags: []
                     )), editing: false, hasActiveRevealControls: false, selected: false, header: tagMask == nil ? header : nil, enabledContextActions: nil, hiddenOffset: false, interaction: interaction, hideCommunityAvatarBadge: communityId != nil)
+                    if ayuFilterHidden {
+                        item.ayuMessageFilterPlaceholder = ayuChatListFilterPlaceholder
+                    }
+                    return item
                 }
             case let .messagePlaceholder(_, presentationData, searchScope):
                 var actionTitle: String?
@@ -1491,6 +1502,71 @@ private struct ChatListSearchListPaneNodeState: Equatable {
     var expandGlobalSearch: Bool = false
     var deletedMessageIds = Set<EngineMessage.Id>()
     var deletedGlobalMessageIds = Set<Int32>()
+}
+
+private struct AyuSearchDisplaySettings: Equatable {
+    let adsHidden: Bool
+    let hideBlocked: Bool
+}
+
+// Use the message's own chat, including the original group after migration.
+// The same author can also appear in a direct dialog or a broadcast result.
+func ayuSearchGroupMessagesByAuthor(_ messages: [EngineMessage]) -> [EnginePeer.Id: Set<EngineMessage.Id>] {
+    var ids: [EnginePeer.Id: Set<EngineMessage.Id>] = [:]
+    for message in messages {
+        let peerId = message.id.peerId
+        if peerId.namespace != Namespaces.Peer.CloudGroup {
+            guard let channel = message.peers[peerId] as? TelegramChannel, case .group = channel.info,
+                  !channel.isMonoForum else { continue }
+        }
+        guard message.ayuCanFilterContent, let author = message.author?.id, author.namespace == Namespaces.Peer.CloudUser else { continue }
+        ids[author, default: []].insert(message.id)
+    }
+    return ids
+}
+
+public func ayuSearchHiddenMessageIds(context: AccountContext, messages: [EngineMessage], matcher: AyuMessageFilterMatcher?, hideBlocked: Bool, deletedIds: Set<EngineMessage.Id> = [], deletedGlobalIds: Set<Int32> = []) -> Signal<Set<EngineMessage.Id>, NoError> {
+    let filtered = ayuSearchHiddenMessageIds(account: context.account, messages: messages, matcher: matcher, deletedIds: deletedIds, deletedGlobalIds: deletedGlobalIds)
+    guard hideBlocked else { return filtered }
+    let byAuthor = ayuSearchGroupMessagesByAuthor(messages)
+    guard !byAuthor.isEmpty else { return filtered }
+    let items = byAuthor.keys.map { TelegramEngine.EngineData.Item.Peer.IsBlocked(id: $0) }
+    return combineLatest(filtered, context.engine.data.subscribe(EngineDataMap(items)))
+    |> map { filtered, states -> Set<EngineMessage.Id> in
+        var hidden = filtered
+        for (author, state) in states where state.knownValue == true {
+            if let ids = byAuthor[author] { hidden.formUnion(ids) }
+        }
+        return hidden
+    }
+    |> distinctUntilChanged
+}
+
+private func ayuFilteredSearchEntries(context: AccountContext, entries: [ChatListSearchEntry], matcher: AyuMessageFilterMatcher?, hideBlocked: Bool, state: ChatListSearchListPaneNodeState) -> Signal<[ChatListSearchEntry], NoError> {
+    guard matcher != nil || hideBlocked else {
+        return .single(entries)
+    }
+    // Work on the actual rows after deduplication and pending removals. A
+    // matching post can occur in a later section than the rest of its album.
+    let messages = entries.compactMap { entry -> EngineMessage? in
+        if case let .message(message, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) = entry {
+            return message
+        }
+        return nil
+    }
+    return ayuSearchHiddenMessageIds(context: context, messages: messages, matcher: matcher, hideBlocked: hideBlocked, deletedIds: state.deletedMessageIds, deletedGlobalIds: state.deletedGlobalMessageIds)
+    |> map { hidden -> [ChatListSearchEntry] in
+        guard !hidden.isEmpty else {
+            return entries
+        }
+        var result = entries
+        for i in entries.indices {
+            if case let .message(message, peer, counters, thread, presentation, count, selected, header, order, resource, section, paused, stats, premium, scope, _) = entries[i], hidden.contains(message.id) {
+                result[i] = .message(message, peer, counters, thread, presentation, count, selected, header, order, resource, section, paused, stats, premium, scope, ayuFilterHidden: true)
+            }
+        }
+        return result
+    }
 }
 
 private func doesPeerMatchFilter(peer: EnginePeer, filter: ChatListNodePeersFilter) -> Bool {
@@ -2154,6 +2230,34 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
         let hadAnySearchMessages = Atomic<Bool>(value: false)
 
         let adsHiddenPromise = self.adsHiddenPromise
+        let ayuSearchMatcher = Promise<AyuMessageFilterMatcher?>()
+        let canFilterSearch: Bool
+        switch location {
+        case .chatList:
+            canFilterSearch = !peersFilter.contains(.onlyLocationResults)
+        case .forum:
+            canFilterSearch = true
+        case .savedMessagesChats:
+            canFilterSearch = false
+        }
+        if canFilterSearch, key != .downloads {
+            ayuSearchMatcher.set(context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.AyuFilters())
+            |> distinctUntilChanged
+            |> deliverOn(ayuSearchFilterCompilationQueue)
+            |> map { filters in
+                return filters.hasEnabledRules ? AyuMessageFilterMatcher(filters: filters) : nil
+            })
+        } else {
+            ayuSearchMatcher.set(.single(nil))
+        }
+        let ayuSearchDisplaySettings = combineLatest(
+            combineLatest(adsHiddenPromise.get(), context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu()))
+            |> map { temporarilyHidden, settings in
+                return AyuSearchDisplaySettings(adsHidden: temporarilyHidden || settings.disableAds, hideBlocked: canFilterSearch && key != .downloads && settings.hideMessagesFromBlockedUsers)
+            }
+            |> distinctUntilChanged,
+            ayuSearchMatcher.get()
+        )
 
         let isPremium = context.engine.data.subscribe(
             TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
@@ -2871,8 +2975,8 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     loadMore = searchContexts.get()
                     |> mapToSignal { searchContexts -> Signal<([FoundRemoteMessages], Bool), NoError> in
                         let i = 0
-                        if let searchContext = searchContexts[i], searchContext.result.hasMore {
-                            if let _ = searchContext.loadMoreIndex {
+                        if let searchContext = searchContexts[i] {
+                            if searchContext.result.hasMore, searchContext.loadMoreIndex != nil {
                                 return context.engine.messages.searchHashtagPosts(hashtag: finalQuery, state: searchContext.result.state, limit: 80)
                                 |> map { result, updatedState -> ChatListSearchMessagesResult in
                                     return ChatListSearchMessagesResult(query: finalQuery, messages: result.messages.map({ EngineMessage($0) }).sorted(by: { $0.index > $1.index }), readStates: result.readStates.mapValues { EnginePeerReadCounters(state: $0, isMuted: false) }, threadInfo: result.threadInfo, hasMore: !result.completed, totalCount: result.totalCount, state: updatedState)
@@ -2887,11 +2991,8 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                                     return .complete()
                                 }
                             } else {
-                                var currentResults: [FoundRemoteMessages] = []
-                                if let currentContext = searchContexts[i] {
-                                    currentResults.append(FoundRemoteMessages(messages: currentContext.result.messages, readCounters: currentContext.result.readStates, threadsData: currentContext.result.threadInfo, totalCount: currentContext.result.totalCount))
-                                }
-                                return .single((currentResults, false))
+                                let page = searchContext.result
+                                return .single(([FoundRemoteMessages(messages: page.messages, readCounters: page.readStates, threadsData: page.threadInfo, totalCount: page.totalCount)], false))
                             }
                         }
 
@@ -2973,15 +3074,13 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
 
                 let loadMore = searchContexts.get()
                 |> mapToSignal { searchContexts -> Signal<([FoundRemoteMessages], Bool), NoError> in
+                    var currentResults: [FoundRemoteMessages] = []
                     for i in 0 ..< 2 {
-                        if let searchContext = searchContexts[i], searchContext.result.hasMore {
-                            var restResults: [Int: FoundRemoteMessages] = [:]
-                            for j in 0 ..< 2 {
-                                if j != i {
-                                    if let otherContext = searchContexts[j] {
-                                        restResults[j] = FoundRemoteMessages(messages: otherContext.result.messages, readCounters: otherContext.result.readStates, threadsData: otherContext.result.threadInfo, totalCount: otherContext.result.totalCount)
-                                    }
-                                }
+                        if let searchContext = searchContexts[i] {
+                            let page = searchContext.result
+                            currentResults.append(FoundRemoteMessages(messages: page.messages, readCounters: page.readStates, threadsData: page.threadInfo, totalCount: page.totalCount))
+                            if !page.hasMore {
+                                continue
                             }
                             if let _ = searchContext.loadMoreIndex {
                                 return context.engine.messages.searchMessages(location: searchLocations[i], query: finalQuery, state: searchContext.result.state, limit: 80)
@@ -2997,21 +3096,16 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                                     }
                                     return .complete()
                                 }
-                            } else {
-                                var currentResults: [FoundRemoteMessages] = []
-                                for i in 0 ..< 2 {
-                                    if let currentContext = searchContexts[i] {
-                                        currentResults.append(FoundRemoteMessages(messages: currentContext.result.messages, readCounters: currentContext.result.readStates, threadsData: currentContext.result.threadInfo, totalCount: currentContext.result.totalCount))
-                                        if currentContext.result.hasMore {
-                                            break
-                                        }
-                                    }
-                                }
-                                return .single((currentResults, false))
                             }
+                            return .single((currentResults, false))
                         }
                     }
 
+                    // The last page has no further cursor. Publish it through the same filter
+                    // path before a gallery or playlist reads the completed result.
+                    if !currentResults.isEmpty {
+                        return .single((currentResults, false))
+                    }
                     return .complete()
                 }
 
@@ -3114,9 +3208,11 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                 resolvedMessage,
                 fixedRecentlySearchedPeers,
                 foundThreads,
-                adsHiddenPromise.get()
+                ayuSearchDisplaySettings
             )
-            |> map { accountPeer, foundLocalPeers, foundRemotePeers, foundRemoteMessages, foundPublicMessages, presentationData, searchState, selectionState, resolvedMessage, recentPeers, allAndFoundThreads, adsHidden -> ([ChatListSearchEntry], Bool, String?)? in
+            |> mapToSignal { accountPeer, foundLocalPeers, foundRemotePeers, foundRemoteMessages, foundPublicMessages, presentationData, searchState, selectionState, resolvedMessage, recentPeers, allAndFoundThreads, ayuDisplaySettings -> Signal<([ChatListSearchEntry], Bool, String?)?, NoError> in
+                let (displaySettings, ayuMatcher) = ayuDisplaySettings
+                let adsHidden = displaySettings.adsHidden
                 let isSearching = foundRemotePeers.3 || foundRemoteMessages.1 || foundPublicMessages.1
                 var entries: [ChatListSearchEntry] = []
                 var index = 0
@@ -3488,7 +3584,13 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     }
                 }
 
-                if let message = resolvedMessage {
+                // A pasted link can also occur on a server page. Prefer the page's copy so
+                // one message cannot produce both a visible row and a filtered tile.
+                if let message = resolvedMessage,
+                   tagMask.map({ message.tags.contains($0) }) ?? true,
+                   !searchState.deletedMessageIds.contains(message.id),
+                   !(message.id.namespace == Namespaces.Message.Cloud && searchState.deletedGlobalMessageIds.contains(message.id.id)),
+                   !foundRemoteMessages.0.contains(where: { page in page.messages.contains(where: { $0.id == message.id }) }) {
                     var peer = EngineRenderedPeer(message: message)
                     if let group = message.peers[message.id.peerId] as? TelegramGroup, let migrationReference = group.migrationReference {
                         if let channelPeer = message.peers[migrationReference.peerId] {
@@ -3585,40 +3687,31 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     entries.append(.addContact(finalQuery, presentationData.theme, presentationData.strings))
                 }
 
-                return (entries, isSearching, query)
+                return ayuFilteredSearchEntries(context: context, entries: entries, matcher: ayuMatcher, hideBlocked: displaySettings.hideBlocked, state: searchState)
+                |> map { filtered -> ([ChatListSearchEntry], Bool, String?)? in
+                    return (filtered, isSearching, query)
+                }
             }
         }
 
-        let foundMessages = searchContexts.get() |> map { searchContexts -> ([EngineMessage], Int32, Bool) in
-            let searchContext = searchContexts[0]
-            if let result = searchContext?.result {
-                return (result.messages, result.totalCount, result.hasMore)
-            } else {
-                return ([], 0, false)
-            }
-        }
+        // Feed galleries and playlists the same evaluated snapshot as the grid/list. Raw search
+        // pages arrive earlier and still contain filtered messages, including the next track.
+        let visibleSearchMedia = Promise<([EngineMessage], Int32, Bool)>()
+        let foundMessages = visibleSearchMedia.get()
 
         let loadMore = {
             updateSearchContexts { previousMap in
                 var updatedMap = previousMap
-                var isSearching = false
                 for i in 0 ..< 2 {
-                    if let previous = updatedMap[i] {
-                        if previous.loadMoreIndex != nil {
-                            continue
-                        }
-                        guard let last = previous.result.messages.last else {
-                            continue
+                    if let previous = updatedMap[i], previous.result.hasMore {
+                        guard previous.loadMoreIndex == nil, let last = previous.result.messages.last else {
+                            return (previousMap, false)
                         }
                         updatedMap[i] = ChatListSearchMessagesContext(result: previous.result, loadMoreIndex: last.index)
-                        isSearching = true
-
-                        if previous.result.hasMore {
-                            break
-                        }
+                        return (updatedMap, true)
                     }
                 }
-                return (updatedMap, isSearching)
+                return (previousMap, false)
             }
         }
 
@@ -3720,7 +3813,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
         }, toggleThreadsSelection: { _, _ in
         }, hidePsa: { _ in
         }, activateChatPreview: { item, _, node, gesture, location in
-            guard let peerContextAction = interaction.peerContextAction else {
+            guard item.ayuMessageFilterPlaceholder == nil, let peerContextAction = interaction.peerContextAction else {
                 gesture?.cancel()
                 return
             }
@@ -3802,6 +3895,10 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
             guard let strongSelf = self else {
                 return false
             }
+            // An old row can still receive a tap while the list replaces it with a placeholder.
+            if strongSelf.tagMask != nil, strongSelf.searchCurrentMessages?.contains(where: { $0.id == message.id }) != true {
+                return false
+            }
             interaction.dismissInput()
 
             let gallerySource: GalleryControllerItemSource
@@ -3857,19 +3954,13 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                 return
             }
 
-            var fetchResourceId: (id: String, size: Int64, isFirstInList: Bool)?
             for entry in currentEntries {
-                switch entry {
-                case let .message(m, _, _, _, _, _, _, _, _, resource, _, _, _, _, _):
-                    if m.id == message.id {
-                        fetchResourceId = resource
-                    }
-                default:
-                    break
+                if case let .message(current, _, _, _, _, _, _, _, _, resource, _, _, _, _, _, hidden) = entry,
+                   current.id == message.id, !hidden {
+                    interaction.messageContextAction(current, node, rect, gesture, key, resource)
+                    return
                 }
             }
-
-            interaction.messageContextAction(EngineMessage(message), node, rect, gesture, key, fetchResourceId)
         }, toggleMediaPlayback: nil, toggleMessagesSelection: { messageId, selected in
             if let messageId = messageId.first {
                 interaction.toggleMessageSelection(messageId, selected)
@@ -3990,7 +4081,7 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     if case let .user(user) = foundPeer.peer, user.flags.contains(.requirePremium) {
                         requiresPremiumForMessagingPeerIds.append(foundPeer.peer.id)
                     }
-                case let .message(_, peer, _, _, _, _, _, _, _, _, _, _, _, _, _):
+                case let .message(_, peer, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
                     if let peer = peer.peer {
                         storyStatsIds.append(peer.id)
                         if case let .user(user) = peer, user.flags.contains(.requirePremium) {
@@ -4045,8 +4136,8 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                         mappedItems[i] = .localPeer(peer, associatedPeer, unreadBadge, index, theme, strings, sortOrder, displayOrder, expandType, stats[peer.id] ?? nil, requiresPremiumForMessaging[peer.id] ?? false, isSelf, details(associatedPeer ?? peer))
                     case let .globalPeer(peer, unreadBadge, index, theme, strings, sortOrder, displayOrder, expandType, _, _, searchQuery):
                         mappedItems[i] = .globalPeer(peer, unreadBadge, index, theme, strings, sortOrder, displayOrder, expandType, stats[peer.peer.id] ?? nil, requiresPremiumForMessaging[peer.peer.id] ?? false, searchQuery)
-                    case let .message(message, peer, combinedPeerReadState, threadInfo, presentationData, totalCount, selected, displayCustomHeader, key, resourceId, section, allPaused, _, _, searchScope):
-                        mappedItems[i] = .message(message, peer, combinedPeerReadState, threadInfo, presentationData, totalCount, selected, displayCustomHeader, key, resourceId, section, allPaused, stats[peer.peerId] ?? nil, requiresPremiumForMessaging[peer.peerId] ?? false, searchScope)
+                    case let .message(message, peer, combinedPeerReadState, threadInfo, presentationData, totalCount, selected, displayCustomHeader, key, resourceId, section, allPaused, _, _, searchScope, ayuFilterHidden):
+                        mappedItems[i] = .message(message, peer, combinedPeerReadState, threadInfo, presentationData, totalCount, selected, displayCustomHeader, key, resourceId, section, allPaused, stats[peer.peerId] ?? nil, requiresPremiumForMessaging[peer.peerId] ?? false, searchScope, ayuFilterHidden: ayuFilterHidden)
                     default:
                         break
                     }
@@ -4221,15 +4312,26 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                         transition.animated = true
                     }
                 }
-                strongSelf.enqueueTransition(transition, firstTime: firstTime)
-
                 var messages: [EngineMessage] = []
                 for entry in newEntries {
-                    if case let .message(message, _, _, _, _, _, _, _, _, _, _, _, _, _, _) = entry {
+                    if case let .message(message, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hidden) = entry, !hidden {
                         messages.append(message)
                     }
                 }
                 strongSelf.searchCurrentMessages = messages
+                if tagMask != nil {
+                    let nextPage = searchContextsValue.with { contexts -> ChatListSearchMessagesResult? in
+                        for i in 0 ..< 2 {
+                            if let page = contexts[i]?.result, page.query == (currentQuery ?? ""), page.hasMore {
+                                return page
+                            }
+                        }
+                        return nil
+                    }
+                    let remaining = nextPage.map { max(0, Int($0.totalCount) - $0.messages.count) } ?? 0
+                    visibleSearchMedia.set(.single((messages, Int32(clamping: messages.count + remaining), nextPage != nil)))
+                }
+                strongSelf.enqueueTransition(transition, firstTime: firstTime)
             }
         }))
 

@@ -264,13 +264,12 @@ final class EmojisChatInputContextPanelNode: ChatInputContextPanelNode {
         let _ = context
         let _ = accountPeerId
         
-        return context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: accountPeerId))
-        |> map { peer -> Bool in
-            var hasPremium = false
-            if case let .user(user) = peer, user.isPremium {
-                hasPremium = true
-            }
-            return hasPremium
+        return context.engine.data.get(
+            TelegramEngine.EngineData.Item.Peer.Peer(id: accountPeerId),
+            TelegramEngine.EngineData.Item.Configuration.Ayu()
+        )
+        |> map { peer, ayuSettings -> Bool in
+            return (peer?.isPremium ?? false) || (ayuSettings.localPremium && chatPeerId.namespace != Namespaces.Peer.SecretChat)
         }
         |> deliverOnMainQueue
         |> map { [weak self, weak itemLayer] hasPremium -> (UIView, CGRect, PeekControllerContent)? in
@@ -336,7 +335,7 @@ final class EmojisChatInputContextPanelNode: ChatInputContextPanelNode {
                         return
                     }
                     
-                    let _ = self.context.engine.accountData.setEmojiStatus(file: file, expirationDate: nil).startStandalone()
+                    let _ = self.context.engine.ayuSetPickerStatus(file: file).startStandalone()
                     
                     var animateInAsReplacement = false
                     animateInAsReplacement = false

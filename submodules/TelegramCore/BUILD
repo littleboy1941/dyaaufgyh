@@ -25,6 +25,7 @@ swift_library(
         "//submodules/WebProxyTransport:WebProxyTransport",
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
         "//submodules/Postbox:Postbox",
+        "//submodules/sqlcipher:sqlcipher",
         "//submodules/CloudData:CloudData",
         "//submodules/EncryptionProvider:EncryptionProvider",
         "//submodules/CryptoUtils:CryptoUtils",
@@ -63,6 +64,7 @@ swift_library(
         "//submodules/Utils/RangeSet:RangeSet",
         "//submodules/MtProtoKit:MtProtoKit",
         "//submodules/Postbox:Postbox",
+        "//submodules/sqlcipher:sqlcipher",
         "//submodules/WebProxyTransport:WebProxyTransport",
         # InstantPageButtonLinkStyleTests round-trips through the flatc-generated TelegramCore_* types.
         "//submodules/TelegramCore/FlatBuffers",
@@ -76,12 +78,21 @@ ios_test_runner(
     os_version = "26.5",
 )
 
+# Synthetic exports from AyuGram 72379. Only the two XCTest bundles need them.
+AYU_ROOM_TEST_FILES = [
+    "Tests/AyuRoomFixtures/ayu-room32.sqlite",
+    "Tests/AyuRoomFixtures/ayu-room34.sqlite",
+    "Tests/AyuRoomFixtures/ayu-room35.sqlite",
+    "Tests/AyuRoomFixtures/ayu-room39.sqlite",
+]
+
 # With the truth sessions' outbox steps on (M6b) the suites run about 13 minutes (old path) and over 15 (core path:
 # TruthFlipTests' 200 default seeds alone take 9), past a long test's 900 s: eternal (3600 s).
 ios_unit_test(
     name = "TelegramCoreTests",
     timeout = "eternal",
     minimum_os_version = "15.0",
+    resources = AYU_ROOM_TEST_FILES,
     runner = ":TelegramCoreTestRunner",
     deps = [
         ":TelegramCoreTestsLib",
@@ -98,6 +109,7 @@ ios_unit_test(
     name = "TelegramCoreTestsLeanSyncCore",
     timeout = "eternal",
     minimum_os_version = "15.0",
+    resources = AYU_ROOM_TEST_FILES,
     runner = ":TelegramCoreTestRunner",
     env = {
         "LEAN_SYNC_CORE": "1",

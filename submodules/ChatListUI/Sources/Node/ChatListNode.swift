@@ -632,7 +632,8 @@ private func mappedInsertEntries(context: AccountContext, nodeInteraction: ChatL
                         header: nil,
                         enabledContextActions: .auto,
                         hiddenOffset: threadInfo?.isHidden == true && !revealed,
-                        interaction: nodeInteraction
+                        interaction: nodeInteraction,
+                        ayuMessageFilterPlaceholder: peerEntry.ayuMessageFilterPlaceholder
                     ), directionHint: entry.directionHint)
                 case let .peers(filter, isSelecting, _, _, filters, displayAutoremoveTimeout, displayPresence):
                     let itemPeer = peer.chatOrMonoforumMainPeer
@@ -896,7 +897,8 @@ private func mappedInsertEntries(context: AccountContext, nodeInteraction: ChatL
                 header: nil,
                 enabledContextActions: .auto,
                 hiddenOffset: groupReferenceEntry.hiddenByDefault && !groupReferenceEntry.revealed,
-                interaction: nodeInteraction
+                interaction: nodeInteraction,
+                ayuMessageFilterPlaceholder: groupReferenceEntry.ayuMessageFilterPlaceholder
             ), directionHint: entry.directionHint)
         case let .ContactEntry(contactEntry):
             let header: ChatListSearchItemHeader? = nil
@@ -1013,7 +1015,8 @@ private func mappedUpdateEntries(context: AccountContext, nodeInteraction: ChatL
                             header: nil,
                             enabledContextActions: .auto,
                             hiddenOffset: threadInfo?.isHidden == true && !revealed,
-                            interaction: nodeInteraction
+                            interaction: nodeInteraction,
+                            ayuMessageFilterPlaceholder: peerEntry.ayuMessageFilterPlaceholder
                     ), directionHint: entry.directionHint)
                     case let .peers(filter, isSelecting, _, _, filters, displayAutoremoveTimeout, displayPresence):
                         let itemPeer = peer.chatOrMonoforumMainPeer
@@ -1227,7 +1230,8 @@ private func mappedUpdateEntries(context: AccountContext, nodeInteraction: ChatL
                         header: nil,
                         enabledContextActions: .auto,
                         hiddenOffset: groupReferenceEntry.hiddenByDefault && !groupReferenceEntry.revealed,
-                        interaction: nodeInteraction
+                        interaction: nodeInteraction,
+                        ayuMessageFilterPlaceholder: groupReferenceEntry.ayuMessageFilterPlaceholder
                 ), directionHint: entry.directionHint)
             case let .ContactEntry(contactEntry):
                 let header: ChatListSearchItemHeader? = nil
@@ -2483,26 +2487,27 @@ public final class ChatListNode: ListViewImpl {
         }
         |> distinctUntilChanged
         
+        let previewUpdates = ayuChatListPreviewUpdates(context: context, location: location, mode: mode, updates: chatListViewUpdate)
         let chatListNodeViewTransition = combineLatest(queue: viewProcessingQueue,
             hideArchivedFolderByDefault,
             displayArchiveIntro,
             storageInfo,
             savedMessagesPeer,
-            chatListViewUpdate,
+            previewUpdates,
             self.statePromise.get(),
             contacts,
             chatListFilters,
             accountIsPremium
         )
         |> mapToQueue { (hideArchivedFolderByDefault, displayArchiveIntro, storageInfo, savedMessagesPeer, updateAndFilter, state, contacts, chatListFilters, accountIsPremiumAndPeer: ChatListNodeAccountPeerState) -> Signal<ChatListNodeListViewTransition, NoError> in
-            let (update, filter) = updateAndFilter
+            let (update, filter, ayuPreviewFilters) = updateAndFilter
             let accountIsPremium = accountIsPremiumAndPeer.isPremium
             
             let previousHideArchivedFolderByDefaultValue = previousHideArchivedFolderByDefault.swap(hideArchivedFolderByDefault)
             
             let innerIsMainTab = location == .chatList(groupId: .root) && chatListFilter == nil
             
-            var (rawEntries, isLoading) = chatListNodeEntriesForView(view: update.list, state: state, savedMessagesPeer: savedMessagesPeer, foundPeers: state.foundPeers, hideArchivedFolderByDefault: hideArchivedFolderByDefault, displayArchiveIntro: displayArchiveIntro, mode: mode, chatListLocation: location, contacts: contacts, accountPeerId: accountPeerId, isMainTab: innerIsMainTab)
+            var (rawEntries, isLoading) = chatListNodeEntriesForView(view: update.list, state: state, savedMessagesPeer: savedMessagesPeer, foundPeers: state.foundPeers, hideArchivedFolderByDefault: hideArchivedFolderByDefault, displayArchiveIntro: displayArchiveIntro, mode: mode, chatListLocation: location, contacts: contacts, accountPeerId: accountPeerId, isMainTab: innerIsMainTab, ayuPreviewFilters: ayuPreviewFilters)
             if isSideList, case .savedMessagesChats = location, let parentPeer = accountIsPremiumAndPeer.parentPeer, let allThreadsEntry = chatListSideListAllThreadsEntry(entries: rawEntries, parentPeer: parentPeer) {
                 rawEntries.append(allThreadsEntry)
                 rawEntries.sort()

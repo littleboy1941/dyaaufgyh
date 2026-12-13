@@ -19,7 +19,6 @@ import InstantPageCache
 import WalletContext
 import UndoUI
 import PeerNameColorScreen
-import SettingsModel
 
 /// Where a Settings row (or one of its actions) goes: today's `PeerInfoSettingsSection` (`PeerInfoScreen.swift`), for
 /// the Settings tab.
@@ -351,9 +350,7 @@ extension SettingsScreen {
         let _ = (activeAccountsAndPeers(context: context)
         |> take(1)
         |> deliverOnMainQueue).startStandalone(next: { accountAndPeer, accountsAndPeers in
-            let current = SettingsAccountKind(isPremium: accountAndPeer?.1.isPremium == true, isTest: context.account.testingEnvironment)
-            let others = accountsAndPeers.map { SettingsAccountKind(isPremium: $0.1.isPremium, isTest: $0.0.account.testingEnvironment) }
-            let limit = settingsAddAccountLimit(current: current, others: others)
+            let limit = context.ayuAccountLimit(current: accountAndPeer?.1, others: accountsAndPeers)
             if limit.reached {
                 var replaceImpl: ((ViewController) -> Void)?
                 let controller = PremiumLimitScreen(context: context, subject: .accounts, count: Int32(limit.count), action: {

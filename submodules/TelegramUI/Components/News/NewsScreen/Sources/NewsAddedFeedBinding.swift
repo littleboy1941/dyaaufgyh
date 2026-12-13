@@ -3,12 +3,55 @@ import ComponentFlow
 import SwiftSignalKit
 import AccountContext
 import TelegramCore
+import TelegramPresentationData
 import CoreListComponentHost
 import NewsFeedSupport
 import NewsFeedComponents
 
+struct NewsAddedChannelFilterStrings {
+    private let isRussian: Bool
+
+    init(_ strings: PresentationStrings) {
+        self.isRussian = strings.baseLanguageCode == "ru"
+    }
+
+    var title: String { self.isRussian ? "Фильтр по каналу" : "Filter by Channel" }
+    var allChannels: String { self.isRussian ? "Все каналы" : "All Channels" }
+    var noChannels: String { self.isRussian ? "Каналы появятся после загрузки публикаций." : "Channels appear after their posts load." }
+    var noPosts: String { self.isRussian ? "Среди загруженных публикаций нет записей этого канала." : "There are no posts from this channel in the loaded feed." }
+    var noCategoryPosts: String { self.isRussian ? "В загруженной части ленты нет публикаций этой категории." : "There are no posts in this category in the loaded feed." }
+    var newCategory: String { self.isRussian ? "Новая категория" : "New Category" }
+    var categoryName: String { self.isRussian ? "Название категории" : "Category Name" }
+    var createCategory: String { self.isRussian ? "Создать категорию" : "Create Category" }
+    var editCategory: String { self.isRussian ? "Изменить выбранную категорию" : "Edit Selected Category" }
+    var deleteCategory: String { self.isRussian ? "Удалить категорию" : "Delete Category" }
+    var deletePrompt: String { self.isRussian ? "Подписки и публикации сохранятся." : "Channels and posts will be kept." }
+    var categoryConflict: String { self.isRussian ? "Категория изменилась. Откройте редактор заново." : "The category changed. Please reopen the editor." }
+    var unavailableChannel: String { self.isRussian ? "Недоступный канал" : "Unavailable Channel" }
+    var categoryChannels: String { self.isRussian ? "Каналы категории и загруженной ленты" : "Channels in the Category and Loaded Feed" }
+    var loading: String { self.isRussian ? "Загрузка…" : "Loading…" }
+    var newerPosts: String { self.isRussian ? "Более новые публикации" : "Newer Posts" }
+    var olderPosts: String { self.isRussian ? "Более ранние публикации" : "Older Posts" }
+    var loadNewer: String { self.isRussian ? "Загрузить новые" : "Load Newer Posts" }
+    var loadOlder: String { self.isRussian ? "Загрузить более ранние" : "Load Older Posts" }
+
+    func selected(_ title: String) -> String {
+        return self.isRussian ? "\(title) (выбрано)" : "\(title) (selected)"
+    }
+}
+
 /// The Added feed's state and resolved messages, and the rows they make.
 final class NewsAddedFeedBinding {
+    struct Channel: Equatable {
+        let id: EnginePeer.Id
+        let title: String
+        var categoryIds: Set<Int64>? = nil
+
+        func contains(_ peerId: EnginePeer.Id) -> Bool {
+            return self.categoryIds?.contains(peerId.toInt64()) ?? (peerId == self.id)
+        }
+    }
+
     struct Rows {
         var items: [CoreListComponentItem]
         /// Item index → the post's position, for read tracking and the pill.
@@ -39,6 +82,7 @@ final class NewsAddedFeedBinding {
         return self.ads.placedAds
     }
     private(set) var state: AddedFeedContext.State?
+    var channelFilter: Channel?
     private var messages: [EngineMessage.Id: EngineMessage] = [:]
     /// The loaded messages are the window's own (`newsWindowIsResolved`): a window first arrives with the previous one's.
     private var isWindowResolved = false
@@ -72,6 +116,32 @@ final class NewsAddedFeedBinding {
 
     /// `windowReplaced` is true when the window was replaced wholesale and the list must be repositioned.
     var updated: ((_ windowReplaced: Bool) -> Void)?
+
+    var canRestoreScrollPosition: Bool {
+        guard let state = self.state, state.didLoadSnapshot else {
+            return false
+        }
+        return !self.isReloading && !state.isLoadingInitial && self.isWindowResolved
+    }
+
+    var availableChannels: [Channel] {
+        guard let state = self.state else {
+            return []
+        }
+        var seen = Set<EnginePeer.Id>()
+        return state.entries.compactMap { entry -> Channel? in
+            guard !seen.contains(entry.peerId),
+                  let peer = entry.messageIds.lazy.compactMap({ self.messages[$0]?.enginePeers[entry.peerId] }).first,
+                  case let .channel(channel) = peer, case .broadcast = channel.info else {
+                return nil
+            }
+            seen.insert(entry.peerId)
+            return Channel(id: entry.peerId, title: channel.title)
+        }.sorted { lhs, rhs in
+            let order = lhs.title.localizedStandardCompare(rhs.title)
+            return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+        }
+    }
 
     init(context: AccountContext) {
         // Held until News is first shown (`releaseRequests()`): loading News sends nothing.
@@ -229,13 +299,13 @@ final class NewsAddedFeedBinding {
         })
     }
 
-    func rows(environment: NewsFeedItemEnvironment) -> Rows {
-        let rows = self.makeRows(environment: environment)
+    func rows(environment: NewsFeedItemEnvironment, clearChannelFilter: @escaping () -> Void) -> Rows {
+        let rows = self.makeRows(environment: environment, clearChannelFilter: clearChannelFilter)
         self.lastRowsWereLoading = rows.isLoading
         return rows
     }
 
-    private func makeRows(environment: NewsFeedItemEnvironment) -> Rows {
+    private func makeRows(environment: NewsFeedItemEnvironment, clearChannelFilter: @escaping () -> Void) -> Rows {
         let presentationData = environment.presentationData
         let theme = presentationData.theme
         // Nothing at all, not even the skeleton, until the stored window is read: stored posts appear without an
@@ -256,6 +326,12 @@ final class NewsAddedFeedBinding {
             // whose posts then appear still; the skeleton during a load from the network, which they then cascade out
             // of. Falling through would show the skeleton (the first load is still under way) over stored posts.
             return Rows(items: [], positions: [:], firstUnreadItemIndex: nil, isLoading: self.lastRowsWereLoading)
+        }
+        if let channel = self.channelFilter {
+            if entries.isEmpty && state.isLoadingInitial {
+                return Rows(items: [], positions: [:], firstUnreadItemIndex: nil, isLoading: true)
+            }
+            return self.filteredRows(entries: entries, channel: channel, state: state, environment: environment, clear: clearChannelFilter)
         }
         if entries.isEmpty {
             if state.isLoadingInitial {
@@ -299,5 +375,40 @@ final class NewsAddedFeedBinding {
             }
         }
         return Rows(items: items, positions: positions, firstUnreadItemIndex: firstUnreadItemIndex, hasPostRows: !items.isEmpty)
+    }
+
+    private func filteredRows(entries: [EngineFeedEntry], channel: Channel, state: AddedFeedContext.State, environment: NewsFeedItemEnvironment, clear: @escaping () -> Void) -> Rows {
+        let presentation = environment.presentationData
+        let theme = presentation.theme
+        var identities = Set<AnyHashable>()
+        let posts = entries.filter { channel.contains($0.peerId) }.compactMap { entry -> CoreListComponentItem? in
+            guard let item = newsPostItem(entry: entry, messages: self.messages, environment: environment), identities.insert(item.identity).inserted else {
+                return nil
+            }
+            return item
+        }
+        let text = NewsAddedChannelFilterStrings(presentation.strings)
+        var items = [newsStatusItem(theme: theme, text: channel.title, actionTitle: text.allChannels, action: clear, identity: "ayu-added-channel")]
+        if state.hasNewer {
+            items.append(newsStatusItem(theme: theme, text: state.isLoadingNewer ? text.loading : text.newerPosts, actionTitle: state.isLoadingNewer ? nil : text.loadNewer, action: { [weak self] in
+                self?.feed.loadNewer()
+            }, identity: "ayu-added-channel-newer"))
+        }
+        if posts.isEmpty && state.hasError {
+            items.append(newsStatusItem(theme: theme, text: presentation.strings.News_Error_Text, actionTitle: presentation.strings.News_Error_Retry, action: { [weak self] in
+                self?.feed.reload()
+            }, identity: "ayu-added-channel-error"))
+        } else if posts.isEmpty {
+            let empty = channel.categoryIds == nil ? text.noPosts : text.noCategoryPosts
+            items.append(newsStatusItem(theme: theme, text: empty, actionTitle: nil, action: nil, identity: "ayu-added-channel-empty"))
+        } else {
+            items.append(contentsOf: posts)
+        }
+        if state.hasOlder && !state.entries.isEmpty {
+            items.append(newsStatusItem(theme: theme, text: state.isLoadingOlder ? text.loading : text.olderPosts, actionTitle: state.isLoadingOlder ? nil : text.loadOlder, action: { [weak self] in
+                self?.feed.loadOlder()
+            }, identity: "ayu-added-channel-older"))
+        }
+        return Rows(items: items, positions: [:], firstUnreadItemIndex: nil, hasPostRows: !posts.isEmpty)
     }
 }

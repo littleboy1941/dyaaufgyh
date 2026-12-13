@@ -668,12 +668,8 @@ extension ChatControllerImpl {
                 
                 let hasSearchTags: Signal<Bool, NoError>
                 if let peerId = chatLocation.peerId, peerId == context.account.peerId {
-                    hasSearchTags = context.engine.data.subscribe(
-                        TelegramEngine.EngineData.Item.Messages.SavedMessageTagStats(peerId: context.account.peerId, threadId: chatLocation.threadId)
-                    )
-                    |> map { tags -> Bool in
-                        return !tags.isEmpty
-                    }
+                    hasSearchTags = context.engine.ayuSavedReactionData(threadId: chatLocation.threadId)
+                    |> map { !$0.counts.isEmpty }
                     |> distinctUntilChanged
                 } else {
                     hasSearchTags = .single(false)
@@ -1397,12 +1393,8 @@ extension ChatControllerImpl {
                 
                 let hasSearchTags: Signal<Bool, NoError>
                 if let peerId = chatLocation.peerId, peerId == context.account.peerId {
-                    hasSearchTags = context.engine.data.subscribe(
-                        TelegramEngine.EngineData.Item.Messages.SavedMessageTagStats(peerId: context.account.peerId, threadId: chatLocation.threadId)
-                    )
-                    |> map { tags -> Bool in
-                        return !tags.isEmpty
-                    }
+                    hasSearchTags = context.engine.ayuSavedReactionData(threadId: chatLocation.threadId)
+                    |> map { !$0.counts.isEmpty }
                     |> distinctUntilChanged
                 } else {
                     hasSearchTags = .single(false)
@@ -2219,43 +2211,20 @@ extension ChatControllerImpl {
                     if baseLanguageCode.contains("-") {
                         baseLanguageCode = baseLanguageCode.components(separatedBy: "-").first ?? baseLanguageCode
                     }
-                    let isPremium = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
-                    |> map { peer -> Bool in
-                        return peer?.isPremium ?? false
-                    } |> distinctUntilChanged
-                    
-                    let isHidden = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.TranslationHidden(id: peerId))
-                    |> distinctUntilChanged
-                    
-                    let hasAutoTranslate = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.AutoTranslateEnabled(id: peerId))
-                    |> distinctUntilChanged
-                    
                     self.translationStateDisposable?.dispose()
-                    self.translationStateDisposable = (combineLatest(
-                        queue: .concurrentDefaultQueue(),
-                        isPremium,
-                        isHidden,
-                        hasAutoTranslate,
-                        ApplicationSpecificNotice.translationSuggestion(accountManager: context.sharedContext.accountManager)
-                    ) |> mapToSignal { isPremium, isHidden, hasAutoTranslate, counterAndTimestamp -> Signal<ChatPresentationTranslationState?, NoError> in
-                        var maybeSuggestPremium = false
-                        if counterAndTimestamp.0 >= 3 {
-                            maybeSuggestPremium = true
-                        }
-                        if (isPremium || maybeSuggestPremium || hasAutoTranslate) && !isHidden {
-                            return chatTranslationState(context: context, peerId: peerId, threadId: chatLocation.threadId)
-                            |> map { translationState -> ChatPresentationTranslationState? in
-                                if let translationState, !translationState.fromLang.isEmpty && (translationState.fromLang != baseLanguageCode || translationState.isEnabled) {
-                                    return ChatPresentationTranslationState(isEnabled: translationState.isEnabled, fromLang: translationState.fromLang, toLang: translationState.toLang ?? baseLanguageCode)
-                                } else {
-                                    return nil
-                                }
-                            }
-                            |> distinctUntilChanged
-                        } else {
-                            return .single(nil)
-                        }
+                    self.translationStateDisposable = (ApplicationSpecificNotice.translationSuggestion(accountManager: context.sharedContext.accountManager)
+                    |> map { $0.0 >= 3 }
+                    |> distinctUntilChanged
+                    |> mapToSignal { suggestPremium in
+                        return ayuChatTranslation(context: context, peerId: peerId, threadId: chatLocation.threadId, suggestPremium: suggestPremium)
                     }
+                    |> map { translation -> ChatPresentationTranslationState? in
+                        guard let translation else { return nil }
+                        let state = translation.state
+                        guard !state.fromLang.isEmpty, state.fromLang != baseLanguageCode || state.isEnabled else { return nil }
+                        return ChatPresentationTranslationState(isEnabled: state.isEnabled, fromLang: state.fromLang, toLang: state.toLang ?? baseLanguageCode, onDeviceOnly: translation.route == .device)
+                    }
+                    |> distinctUntilChanged
                     |> deliverOnMainQueue).startStrict(next: { [weak self] chatTranslationState in
                         guard let strongSelf = self else {
                             return

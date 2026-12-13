@@ -79,8 +79,10 @@ public func peerMessageAllowedReactions(context: AccountContext, message: Engine
 }
 
 public func tagMessageReactions(context: AccountContext, subPeerId: EnginePeer.Id?) -> Signal<[ReactionItem], NoError> {
-    let topTags: Signal<([MessageReaction.Reaction], [Int64: TelegramMediaFile]), NoError> = context.engine.data.get(TelegramEngine.EngineData.Item.Messages.SavedMessageTagStats(peerId: context.account.peerId, threadId: subPeerId?.toInt64()))
-    |> mapToSignal { tagStats -> Signal<([MessageReaction.Reaction], [Int64: TelegramMediaFile]), NoError> in
+    let topTags: Signal<([MessageReaction.Reaction], [Int64: TelegramMediaFile], Bool), NoError> = context.engine.ayuSavedReactionData(threadId: subPeerId?.toInt64())
+    |> take(1)
+    |> mapToSignal { data -> Signal<([MessageReaction.Reaction], [Int64: TelegramMediaFile], Bool), NoError> in
+        let tagStats = data.counts
         let reactions = tagStats.sorted(by: { lhs, rhs in
             if lhs.value != rhs.value {
                 return lhs.value > rhs.value
@@ -98,8 +100,8 @@ public func tagMessageReactions(context: AccountContext, subPeerId: EnginePeer.I
         }
         
         return context.engine.stickers.resolveInlineStickersLocal(fileIds: customFileIds)
-        |> map { files -> ([MessageReaction.Reaction], [Int64: TelegramMediaFile]) in
-            return (reactions, files)
+        |> map { files -> ([MessageReaction.Reaction], [Int64: TelegramMediaFile], Bool) in
+            return (reactions, files, data.isLocal)
         }
     }
     
@@ -218,6 +220,7 @@ public func tagMessageReactions(context: AccountContext, subPeerId: EnginePeer.I
                         isCustom: true
                     ))
                 case .stars:
+                    if topTags.2 { continue }
                     if let reaction = availableReactions?.reactions.first(where: { $0.value == .stars }) {
                         guard let centerAnimation = reaction.centerAnimation else {
                             continue

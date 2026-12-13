@@ -22,6 +22,11 @@ import ChatPresentationInterfaceState
 
 extension ChatControllerImpl {
     func openMessageContextMenu(message: EngineMessage, selectAll: Bool, node: ASDisplayNode, frame: CGRect, anyRecognizer: UIGestureRecognizer?, location: CGPoint?) -> Void {
+        // The menu below fetches the original message from history.
+        if (node as? ChatMessageItemView)?.item?.content.firstMessageAttributes.ayuFilterPlaceholder != nil {
+            (anyRecognizer as? ContextGesture)?.cancel()
+            return
+        }
         if self.presentationInterfaceState.interfaceState.selectionState != nil {
             return
         }
@@ -48,12 +53,15 @@ extension ChatControllerImpl {
             }
 
             let canBypassReactionRestrictions = canBypassRestrictions(chatPresentationInterfaceState: self.presentationInterfaceState)
+            // A long press may point at any album photo. Read the checked
+            // reactions from the same row that receives the tag below.
+            let reactionMessage = self.ayuSavedReactions != nil ? (messages.first ?? topMessage) : topMessage
 
             let _ = combineLatest(queue: .mainQueue(),
                 self.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: self.context.account.peerId)),
                 contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState: self.presentationInterfaceState, context: self.context, messages: updatedMessages, controllerInteraction: self.controllerInteraction, selectAll: selectAll, interfaceInteraction: self.interfaceInteraction, messageNode: node as? ChatMessageItemView),
                 peerMessageAllowedReactions(context: self.context, message: topMessage, ignoreDefault: canBypassReactionRestrictions),
-                peerMessageSelectedReactions(context: self.context, message: EngineMessage(topMessage)),
+                peerMessageSelectedReactions(context: self.context, message: EngineMessage(reactionMessage)),
                 topMessageReactions(context: self.context, message: topMessage, subPeerId: self.chatLocation.threadId.flatMap(EnginePeer.Id.init), ignoreDefault: canBypassReactionRestrictions),
                 ApplicationSpecificNotice.getChatTextSelectionTips(accountManager: self.context.sharedContext.accountManager)
             ).startStandalone(next: { [weak self] peer, actions, allowedReactionsAndStars, selectedReactions, topReactions, chatTextSelectionTips in
@@ -62,6 +70,11 @@ extension ChatControllerImpl {
                 }
                 
                 var (allowedReactions, _) = allowedReactionsAndStars
+                let localTags = self.ayuSavedReactions != nil
+                    && topMessage.areReactionsTags(accountPeerId: self.context.account.peerId)
+                    && AyuLocalSavedLabel.isEligible(message: topMessage, accountPeerId: self.context.account.peerId)
+                    && reactionMessage.areReactionsTags(accountPeerId: self.context.account.peerId)
+                    && AyuLocalSavedLabel.isEligible(message: reactionMessage, accountPeerId: self.context.account.peerId)
                 
                 var actions = actions
                 switch actions.content {
@@ -133,8 +146,11 @@ extension ChatControllerImpl {
                     actions.reactionItems = topReactions.map { ReactionContextItem.reaction(item: $0, icon: .none) }
                     actions.selectedReactionItems = selectedReactions.reactions
                     if message.areReactionsTags(accountPeerId: self.context.account.peerId) {
-                        if self.presentationInterfaceState.isPremium {
+                        if self.presentationInterfaceState.isPremium || localTags {
                             actions.reactionsTitle = presentationData.strings.Chat_ContextMenuTagsTitle
+                            if localTags {
+                                actions.alwaysAllowPremiumReactions = true
+                            }
                         } else {
                             actions.reactionsTitle = presentationData.strings.Chat_MessageContextMenu_NonPremiumTagsTitle
                             actions.reactionsLocked = true
@@ -185,7 +201,7 @@ extension ChatControllerImpl {
                                     hasTrending: false,
                                     topReactionItems: reactionItems,
                                     areUnicodeEmojiEnabled: false,
-                                    areCustomEmojiEnabled: !premiumConfiguration.isPremiumDisabled,
+                                    areCustomEmojiEnabled: localTags || !premiumConfiguration.isPremiumDisabled,
                                     chatPeerId: self.chatLocation.peerId,
                                     selectedItems: selectedReactions.files
                                 )
@@ -364,6 +380,16 @@ extension ChatControllerImpl {
                     }
                     
                     controller?.view.endEditing(true)
+
+                    if localTags {
+                        controller?.dismiss()
+                        let _ = self.context.engine.ayuSetSavedReaction(ids: [message.id], reaction: chosenUpdatedReaction, selected: nil).startStandalone()
+                        return
+                    }
+                    if self.ayuSavedReactions != nil, message.areReactionsTags(accountPeerId: self.context.account.peerId) {
+                        controller?.dismiss()
+                        return
+                    }
                     
                     if case .stars = chosenUpdatedReaction.reaction {
                         if !canSendReactionsToChat(self.presentationInterfaceState) {

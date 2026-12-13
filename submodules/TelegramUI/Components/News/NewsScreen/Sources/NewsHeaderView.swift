@@ -114,10 +114,10 @@ final class NewsHeaderView: UIView, NavigationBarComponentTransitionSource {
     var activateSearch: (() -> Void)?
     /// The switch was tapped: the screen switches the feed to the other mode.
     var toggleDisplayMode: (() -> Void)?
-    /// The tab bar item's menu (Reload Feed, Mark All as Read), which VoiceOver cannot long-press: the switch offers
-    /// both as VoiceOver actions.
+    /// VoiceOver alternatives to the tab bar item's long-press menu.
     var reloadFeed: (() -> Void)?
     var markAllAsRead: (() -> Void)?
+    var openAddedChannelPicker: (() -> Void)?
     var selectSegment: ((Int) -> Void)?
 
     override init(frame: CGRect) {
@@ -334,6 +334,19 @@ final class NewsHeaderView: UIView, NavigationBarComponentTransitionSource {
     private func updateButtons(params: Params, transition: ComponentTransition) -> CGSize {
         let layout = params.layout
         let displayMode = self.displayMode
+        var accessibilityActions = [
+            NavigationBarComponent.Button.AccessibilityAction(name: params.strings.News_ReloadFeed, perform: { [weak self] in
+                self?.reloadFeed?()
+            }),
+            NavigationBarComponent.Button.AccessibilityAction(name: params.strings.News_MarkAllAsRead, perform: { [weak self] in
+                self?.markAllAsRead?()
+            })
+        ]
+        if params.selectedSegment == 1 && !params.isSearchActive {
+            accessibilityActions.append(NavigationBarComponent.Button.AccessibilityAction(name: NewsAddedChannelFilterStrings(params.strings).title, perform: { [weak self] in
+                self?.openAddedChannelPicker?()
+            }))
+        }
         return self.buttons.update(
             transition: transition,
             component: AnyComponent(ChatListHeaderComponent(
@@ -357,15 +370,7 @@ final class NewsHeaderView: UIView, NavigationBarComponentTransitionSource {
                             },
                             // VoiceOver names the action: a mode's name would be heard as the mode on screen.
                             accessibilityLabel: displayMode == .compact ? params.strings.VoiceOver_Common_Expand : params.strings.VoiceOver_Common_Collapse,
-                            // The tab bar item's long-press menu, which VoiceOver cannot reach there.
-                            accessibilityActions: [
-                                NavigationBarComponent.Button.AccessibilityAction(name: params.strings.News_ReloadFeed, perform: { [weak self] in
-                                    self?.reloadFeed?()
-                                }),
-                                NavigationBarComponent.Button.AccessibilityAction(name: params.strings.News_MarkAllAsRead, perform: { [weak self] in
-                                    self?.markAllAsRead?()
-                                })
-                            ]
+                            accessibilityActions: accessibilityActions
                         )
                     ],
                     backPressed: nil

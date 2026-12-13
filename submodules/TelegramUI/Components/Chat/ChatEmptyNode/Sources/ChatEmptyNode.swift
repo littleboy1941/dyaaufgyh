@@ -90,6 +90,7 @@ public protocol ChatEmptyNodeStickerContentNode: ASDisplayNode {
 public final class ChatEmptyNodeGreetingChatContent: ASDisplayNode, ChatEmptyNodeStickerContentNode, ChatEmptyNodeContent, ASGestureRecognizerDelegate {
     private let context: AccountContext
     private let interaction: ChatPanelInterfaceInteraction?
+    private let hidesSticker: Bool
     
     private let titleNode: ImmediateTextNode
     private let textNode: ImmediateTextNode
@@ -104,9 +105,10 @@ public final class ChatEmptyNodeGreetingChatContent: ASDisplayNode, ChatEmptyNod
     private let disposable = MetaDisposable()
     private var currentCustomStickerFile: TelegramMediaFile?
         
-    public init(context: AccountContext, interaction: ChatPanelInterfaceInteraction?) {
+    public init(context: AccountContext, interaction: ChatPanelInterfaceInteraction?, hidesSticker: Bool = false) {
         self.context = context
         self.interaction = interaction
+        self.hidesSticker = hidesSticker
         
         self.titleNode = ImmediateTextNode()
         self.titleNode.maximumNumberOfLines = 0
@@ -125,14 +127,22 @@ public final class ChatEmptyNodeGreetingChatContent: ASDisplayNode, ChatEmptyNod
         self.stickerNode = ChatMediaInputStickerGridItemNode()
         
         super.init()
+
+        self.isUserInteractionEnabled = !hidesSticker
         
         self.addSubnode(self.titleNode)
         self.addSubnode(self.textNode)
-        self.addSubnode(self.stickerNode)
+        if !hidesSticker {
+            self.addSubnode(self.stickerNode)
+        }
     }
     
     override public func didLoad() {
         super.didLoad()
+
+        guard !self.hidesSticker else {
+            return
+        }
         
         let tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(self.stickerTapGesture(_:)))
         tapRecognizer.delegate = self.wrappedGestureRecognizerDelegate
@@ -148,7 +158,7 @@ public final class ChatEmptyNodeGreetingChatContent: ASDisplayNode, ChatEmptyNod
     }
     
     @objc private func stickerTapGesture(_ gestureRecognizer: UITapGestureRecognizer) {
-        guard let stickerItem = self.stickerItem else {
+        guard !self.hidesSticker, let stickerItem = self.stickerItem else {
             return
         }
         let _ = self.interaction?.sendSticker(.standalone(media: stickerItem.stickerItem.file._parse()), false, self.view, self.stickerNode.bounds, nil, [])
@@ -191,13 +201,15 @@ public final class ChatEmptyNodeGreetingChatContent: ASDisplayNode, ChatEmptyNod
             inset = 15.0
         }
         
-        if let customStickerFile, let dimensions = customStickerFile.dimensions?.cgSize {
+        if self.hidesSticker {
+            stickerSize = .zero
+        } else if let customStickerFile, let dimensions = customStickerFile.dimensions?.cgSize {
             stickerSize = dimensions.aspectFitted(stickerSize)
         }
         
-        if let item = self.stickerItem, previousCustomStickerFile == customStickerFile {
+        if !self.hidesSticker, let item = self.stickerItem, previousCustomStickerFile == customStickerFile {
             self.stickerNode.updateLayout(item: item, size: stickerSize, isVisible: true, synchronousLoads: true)
-        } else if !self.didSetupSticker || previousCustomStickerFile != customStickerFile {
+        } else if !self.hidesSticker, !self.didSetupSticker || previousCustomStickerFile != customStickerFile {
             let sticker: Signal<TelegramMediaFile?, NoError>
             if let customStickerFile {
                 sticker = .single(customStickerFile)
@@ -267,7 +279,7 @@ public final class ChatEmptyNodeGreetingChatContent: ASDisplayNode, ChatEmptyNod
         
         let insets = UIEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
         let titleSpacing: CGFloat = 5.0
-        let stickerSpacing: CGFloat = 5.0
+        let stickerSpacing: CGFloat = self.hidesSticker ? 0.0 : 5.0
         
         var contentWidth: CGFloat = 220.0
         var contentHeight: CGFloat = 0.0
@@ -287,8 +299,10 @@ public final class ChatEmptyNodeGreetingChatContent: ASDisplayNode, ChatEmptyNod
         let textFrame = CGRect(origin: CGPoint(x: contentRect.minX + floor((contentRect.width - textSize.width) / 2.0), y: titleFrame.maxY + titleSpacing), size: textSize)
         transition.updateFrame(node: self.textNode, frame: textFrame)
         
-        let stickerFrame = CGRect(origin: CGPoint(x: contentRect.minX + floor((contentRect.width - stickerSize.width) / 2.0), y: textFrame.maxY + stickerSpacing), size: stickerSize)
-        transition.updateFrame(node: self.stickerNode, frame: stickerFrame)
+        if !self.hidesSticker {
+            let stickerFrame = CGRect(origin: CGPoint(x: contentRect.minX + floor((contentRect.width - stickerSize.width) / 2.0), y: textFrame.maxY + stickerSpacing), size: stickerSize)
+            transition.updateFrame(node: self.stickerNode, frame: stickerFrame)
+        }
         
         return contentRect.insetBy(dx: -insets.left, dy: -insets.top).size
     }
@@ -1294,7 +1308,7 @@ private enum ChatEmptyNodeContentType: Equatable {
     case secret
     case group
     case cloud
-    case greeting
+    case greeting(hidesSticker: Bool)
     case topic
     case premiumRequired
     case starsRequired(Int64?)
@@ -1582,6 +1596,10 @@ public final class ChatEmptyNode: ASDisplayNode {
     
     private var content: (ChatEmptyNodeContentType, ASDisplayNode & ChatEmptyNodeContent)?
     private var attachedDescriptionNode: EmptyAttachedDescriptionNode?
+    private let greetingSettingsDisposable = MetaDisposable()
+    // Wait for this account's setting before adding a sticker to a live greeting.
+    private var hideGreetingStickers = true
+    private var refreshGreetingLayout: (() -> Void)?
     
     public init(context: AccountContext, interaction: ChatPanelInterfaceInteraction?) {
         self.context = context
@@ -1594,6 +1612,23 @@ public final class ChatEmptyNode: ASDisplayNode {
         self.isUserInteractionEnabled = false
         
         self.addSubnode(self.backgroundNode)
+
+        if interaction != nil {
+            self.greetingSettingsDisposable.set((context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+            |> map { $0.hideGreetingStickers }
+            |> distinctUntilChanged
+            |> deliverOnMainQueue).startStrict(next: { [weak self] value in
+                guard let self, self.hideGreetingStickers != value else {
+                    return
+                }
+                self.hideGreetingStickers = value
+                self.refreshGreetingLayout?()
+            }))
+        }
+    }
+
+    deinit {
+        self.greetingSettingsDisposable.dispose()
     }
     
     override public func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -1636,6 +1671,7 @@ public final class ChatEmptyNode: ASDisplayNode {
     
     public func updateLayout(interfaceState: ChatPresentationInterfaceState, subject: Subject, loadingNode: ChatLoadingNode?, backgroundNode: WallpaperBackgroundNode?, size: CGSize, insets: UIEdgeInsets, leftInset: CGFloat, rightInset: CGFloat, transition: ContainedViewLayoutTransition) {
         self.wallpaperBackgroundNode = backgroundNode
+        self.refreshGreetingLayout = nil
         
         if self.currentTheme !== interfaceState.theme || self.currentStrings !== interfaceState.strings {
             self.currentTheme = interfaceState.theme
@@ -1656,7 +1692,7 @@ public final class ChatEmptyNode: ASDisplayNode {
             contentType = .regular
         case let .emptyChat(emptyType):
             if case .customGreeting = emptyType {
-                contentType = .greeting
+                contentType = .greeting(hidesSticker: false)
             } else if case .customChatContents = interfaceState.subject {
                 contentType = .cloud
             } else if case .replyThread = interfaceState.chatLocation {
@@ -1683,7 +1719,26 @@ public final class ChatEmptyNode: ASDisplayNode {
                         if peer.isDeleted || peer.botInfo != nil || peer.flags.contains(.isSupport) || peer.isScam || interfaceState.peerIsBlocked {
                             contentType = .regular
                         } else {
-                            contentType = .greeting
+                            let observesGreetingSetting = self.interaction != nil && interfaceState.mode != .standard(.previewing)
+                            contentType = .greeting(hidesSticker: observesGreetingSetting && self.hideGreetingStickers)
+                            if observesGreetingSetting {
+                                self.refreshGreetingLayout = { [weak self] in
+                                    guard let self else {
+                                        return
+                                    }
+                                    self.updateLayout(
+                                        interfaceState: interfaceState,
+                                        subject: subject,
+                                        loadingNode: nil,
+                                        backgroundNode: self.wallpaperBackgroundNode,
+                                        size: size,
+                                        insets: insets,
+                                        leftInset: leftInset,
+                                        rightInset: rightInset,
+                                        transition: .immediate
+                                    )
+                                }
+                            }
                             if interfaceState.businessIntro != nil {
                                 displayAttachedDescription = true
                             }
@@ -1738,9 +1793,9 @@ public final class ChatEmptyNode: ASDisplayNode {
                     })
                     interfaceInteraction.presentControllerInCurrent(controller, nil)
                 }
-            case .greeting:
-                node = ChatEmptyNodeGreetingChatContent(context: self.context, interaction: self.interaction)
-                updateGreetingSticker = true
+            case let .greeting(hidesSticker):
+                node = ChatEmptyNodeGreetingChatContent(context: self.context, interaction: self.interaction, hidesSticker: hidesSticker)
+                updateGreetingSticker = !hidesSticker
             case .topic:
                 node = ChatEmptyNodeTopicChatContent(context: self.context)
             case .premiumRequired:
@@ -1758,7 +1813,9 @@ public final class ChatEmptyNode: ASDisplayNode {
             }
         }
         switch contentType {
-        case .greeting, .premiumRequired, .starsRequired, .cloud:
+        case let .greeting(hidesSticker):
+            self.isUserInteractionEnabled = !hidesSticker || displayAttachedDescription
+        case .premiumRequired, .starsRequired, .cloud:
             self.isUserInteractionEnabled = true
         default:
             self.isUserInteractionEnabled = false

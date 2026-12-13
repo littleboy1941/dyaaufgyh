@@ -150,6 +150,7 @@ final class MentionChatInputContextPanelNode: ChatInputContextPanelNode {
             if let strongSelf = self, let interfaceInteraction = strongSelf.interfaceInteraction {
                 switch strongSelf.mode {
                     case .input:
+                        let suffix = chatTextInputMentionSuffix(peer: peer, addComma: strongSelf.context.ayuChatInputOptions.addCommaAfterMention)
                         interfaceInteraction.updateTextInputStateAndMode { textInputState, inputMode in
                             var mentionQueryRange: NSRange?
                             inner: for (range, type, _) in textInputStateContextQueryRangeAndType(textInputState) {
@@ -161,11 +162,11 @@ final class MentionChatInputContextPanelNode: ChatInputContextPanelNode {
                             
                             if let range = mentionQueryRange {
                                 if let addressName = peer.addressName, !addressName.isEmpty {
-                                    return (textInputState.replacingFlatRange(range, with: addressName + " "), inputMode)
+                                    return (textInputState.replacingFlatRange(range, with: addressName + suffix), inputMode)
                                 } else if !peer.compactDisplayTitle.isEmpty {
                                     let replacementText = NSMutableAttributedString()
                                     replacementText.append(NSAttributedString(string: peer.compactDisplayTitle, attributes: [ChatTextInputAttributes.textMention: ChatTextInputTextMentionAttribute(peerId: peer.id)]))
-                                    replacementText.append(NSAttributedString(string: " "))
+                                    replacementText.append(NSAttributedString(string: suffix))
 
                                     // The widened range eats the leading "@" as well as the query.
                                     let updatedRange = NSRange(location: range.location - 1, length: range.length + 1)

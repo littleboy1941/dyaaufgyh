@@ -403,14 +403,19 @@ private final class VisualMediaItemNode: ASDisplayNode {
 }
 
 private final class VisualMediaItem {
-    let index: UInt32?
+    let id: EngineMessage.Id
     let message: EngineRawMessage?
     let dimensions: CGSize
     let aspectRatio: CGFloat
 
-    init(message: EngineRawMessage, index: UInt32?) {
-        self.index = index
-        self.message = message
+    init(message: EngineRawMessage, filtered: Bool) {
+        self.id = message.id
+        self.message = filtered ? nil : message
+        if filtered {
+            self.aspectRatio = 1.0
+            self.dimensions = CGSize(width: 100.0, height: 100.0)
+            return
+        }
         
         var aspectRatio: CGFloat = 1.0
         var dimensions = CGSize(width: 100.0, height: 100.0)
@@ -424,16 +429,6 @@ private final class VisualMediaItem {
         }
         self.aspectRatio = aspectRatio
         self.dimensions = dimensions
-    }
-    
-    var stableId: UInt32 {
-        if let index = self.index {
-            return index
-        } else if let message = self.message {
-            return message.stableId
-        } else {
-            return 0
-        }
     }
 }
 
@@ -627,7 +622,8 @@ final class ChatListSearchMediaNode: ASDisplayNode, ASScrollViewDelegate {
     private var hiddenMediaDisposable: Disposable?
     private var mediaItems: [VisualMediaItem] = []
     private var itemsLayout: ItemsLayout?
-    private var visibleMediaItems: [UInt32: VisualMediaItemNode] = [:]
+    private var visibleMediaItems: [EngineMessage.Id: VisualMediaItemNode] = [:]
+    private var filteredMediaLabels: [EngineMessage.Id: UILabel] = [:]
     private var initialized = false
     
     private var decelerationAnimator: ConstantDisplayLinkAnimator?
@@ -701,13 +697,11 @@ final class ChatListSearchMediaNode: ASDisplayNode, ASScrollViewDelegate {
         default:
             self.mediaItems.removeAll()
             
-            var index: UInt32 = 0
-            if let entries = entries {   
+            if let entries = entries {
                 for entry in entries {
-                    if case let .message(message, _, _, _, _, _, _, _, _, _, _, _, _, _, _) = entry {
-                        self.mediaItems.append(VisualMediaItem(message: message._asMessage(), index: nil))
+                    if case let .message(message, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hidden) = entry {
+                        self.mediaItems.append(VisualMediaItem(message: message._asMessage(), filtered: hidden))
                     }
-                    index += 1
                 }
             }
             self.itemsLayout = nil
@@ -757,7 +751,7 @@ final class ChatListSearchMediaNode: ASDisplayNode, ASScrollViewDelegate {
     func transitionNodeForGallery(messageId: EngineMessage.Id, media: EngineRawMedia) -> (ASDisplayNode, CGRect, () -> (UIView?, UIView?))? {
         for item in self.mediaItems {
             if let message = item.message, message.id == messageId {
-                if let itemNode = self.visibleMediaItems[message.stableId] {
+                if let itemNode = self.visibleMediaItems[message.id] {
                     return itemNode.transitionNode()
                 }
                 break
@@ -868,13 +862,34 @@ final class ChatListSearchMediaNode: ASDisplayNode, ASScrollViewDelegate {
         
         var headerItem: EngineRawMessage?
         
-        var validIds = Set<UInt32>()
+        var validIds = Set<EngineMessage.Id>()
+        var filteredIds = Set<EngineMessage.Id>()
         if minVisibleIndex <= maxVisibleIndex {
             for i in minVisibleIndex ... maxVisibleIndex {
-                let stableId = self.mediaItems[i].stableId
-                validIds.insert(stableId)
-                
+                let stableId = self.mediaItems[i].id
                 let itemFrame = itemsLayout.frame(forItemAt: i, sideInset: sideInset)
+                // Keep the cell for paging, but never create a thumbnail, gestures or selection
+                // for a filtered message. A previous media node with this id is retired below.
+                if self.mediaItems[i].message == nil {
+                    filteredIds.insert(stableId)
+                    let label: UILabel
+                    if let current = self.filteredMediaLabels[stableId] {
+                        label = current
+                    } else {
+                        label = UILabel()
+                        label.font = UIFont.systemFont(ofSize: 13.0)
+                        label.textAlignment = .center
+                        label.numberOfLines = 0
+                        label.text = ayuChatListFilterPlaceholder
+                        self.filteredMediaLabels[stableId] = label
+                        self.scrollNode.view.addSubview(label)
+                    }
+                    label.frame = itemFrame
+                    label.backgroundColor = theme.list.mediaPlaceholderColor
+                    label.textColor = theme.list.itemPrimaryTextColor
+                    continue
+                }
+                validIds.insert(stableId)
                 
                 let itemNode: VisualMediaItemNode
                 if let current = self.visibleMediaItems[stableId] {
@@ -897,7 +912,10 @@ final class ChatListSearchMediaNode: ASDisplayNode, ASScrollViewDelegate {
                 itemNode.updateIsVisible(itemFrame.intersects(activeRect))
             }
         }
-        var removeKeys: [UInt32] = []
+        for id in self.filteredMediaLabels.keys.filter({ !filteredIds.contains($0) }) {
+            self.filteredMediaLabels.removeValue(forKey: id)?.removeFromSuperview()
+        }
+        var removeKeys: [EngineMessage.Id] = []
         for (id, _) in self.visibleMediaItems {
             if !validIds.contains(id) {
                 removeKeys.append(id)
@@ -905,6 +923,10 @@ final class ChatListSearchMediaNode: ASDisplayNode, ASScrollViewDelegate {
         }
         for id in removeKeys {
             if let itemNode = self.visibleMediaItems.removeValue(forKey: id) {
+                if filteredIds.contains(id) {
+                    itemNode.cancelPreviewGesture()
+                    itemNode.updateIsVisible(false)
+                }
                 itemNode.removeFromSupernode()
             }
         }

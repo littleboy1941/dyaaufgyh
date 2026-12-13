@@ -75,6 +75,18 @@ AyuRegexDestroy(compiled)
 require(outcome == Int32(AYU_REGEX_ERROR), "exhausted native budget returns an error")
 print("Ayu message filters: all 29 checks passed.")
 
+var searchEvaluation = AyuMessageFilterEvaluation(matcher: AyuMessageFilterMatcher(filters: filters))
+require(searchEvaluation.shouldHide(text: "РЕКЛАМА", isBroadcastChannel: true, peerId: channelId), "search applies the shared rule to channels")
+require(!searchEvaluation.shouldHide(text: "РЕКЛАМА", isBroadcastChannel: false, peerId: chatId), "search honors a shared-rule exception")
+require(searchEvaluation.shouldHide(text: "[ad]", isBroadcastChannel: false, peerId: chatId), "search applies the selected chat rule")
+require(!searchEvaluation.shouldHide(text: "[ad]", isBroadcastChannel: true, peerId: channelId), "search does not apply the chat rule to another dialog")
+require(searchEvaluation.shouldHide(text: "discard", isBroadcastChannel: false, peerId: otherChatId), "search applies a reversed rule in its dialog")
+require(!searchEvaluation.shouldHide(text: "KEEP this", isBroadcastChannel: false, peerId: otherChatId), "search keeps matching text for a reversed rule")
+var searchRegex = AyuMessageFilterEvaluation(matcher: AyuMessageFilterMatcher(filters: regularExpressionFilters))
+require(searchRegex.shouldHide(text: "скидка 20%", isBroadcastChannel: true, peerId: channelId), "search applies the shared regex")
+require(!searchRegex.shouldHide(text: "скидка 20%", isBroadcastChannel: false, peerId: channelId), "search honors disabled shared rules for ordinary chats")
+print("Ayu message search: all 8 checks passed.")
+
 func androidRule(_ id: String, _ pattern: String, dialogId: Any = NSNull()) -> [String: Any] {
     return ["id": id, "dialogId": dialogId, "text": pattern, "enabled": true, "caseInsensitive": true, "reversed": false]
 }
@@ -93,7 +105,7 @@ let fixture: [String: Any] = [
         androidRule(importedId, "chat rule", dialogId: -1636445956),
         androidRule(conflictedId, "first"),
         androidRule(conflictedId, "second"),
-        androidRule("58501FBC-C69E-4BC0-A2B5-E27E9CCEAA0B", "<button>"),
+        androidRule("58501FBC-C69E-4BC0-A2B5-E27E9CCEAA0B", ""),
         androidRule("0FD18B2A-B9D6-46F2-9604-D924ED8A2E3F", "["),
         missingScope,
         NSNull()
@@ -109,7 +121,7 @@ require(preview.additions.count == 1, "only the valid shared Android rule is pro
 require(preview.additions.first?.isRegex == true, "Android v2 text is a regex")
 require(preview.additions.first?.text.utf16.elementsEqual(rawPattern.utf16) == true, "import preserves significant spaces and UTF-16")
 require(preview.duplicateCount == 1 && preview.conflictCount == 2, "duplicates and conflicting shared rows are counted")
-require(preview.invalidCount == 4 && preview.chatRuleCount == 1, "malformed, special, and chat rules are reported")
+require(preview.invalidCount == 4 && preview.chatRuleCount == 1, "malformed, empty, and chat rules are reported")
 require(preview.exclusionCount == 1 && preview.removalCount == 2, "non-applied Android records are counted")
 let merged = AyuAndroidFilterImport.applying(preview, to: filters)
 require(Array(merged.rules.dropLast()) == filters.rules, "import appends without deleting or replacing existing rules")
@@ -193,3 +205,165 @@ var removedShared = sharedOnly
 removedShared.rules.removeLast()
 require(AyuAndroidFilterImport.applying(exclusionPreview, to: removedShared) == removedShared, "an exclusion cannot attach to a rule removed after preview")
 print("Android filter import: all 33 checks passed.")
+
+let tagData = try JSONSerialization.data(withJSONObject: [
+    "version": 2,
+    "filters": [
+        androidRule(importedId, "<button>"),
+        androidRule(conflictedId, "<type>(1|3)</type>")
+    ]
+])
+let tagImport = try AyuAndroidFilterImport(data: tagData)
+let tagPreview = tagImport.preview(against: AyuMessageFilters())
+require(tagPreview.invalidCount == 0 && tagPreview.additions.count == 2, "Android metadata patterns are accepted")
+let tagFilters = AyuAndroidFilterImport.applying(tagPreview, to: AyuMessageFilters())
+let buttonMessage = AyuFilterMetadata(type: .text, buttons: ["Yes", "No"])
+let plainMessage = AyuFilterMetadata(type: .text, buttons: [])
+let photoMessage = AyuFilterMetadata(type: .photo, buttons: [])
+require(buttonMessage.formatted(text: "Hi") == "Hi\n\n<button>Yes</button>\n<button>No</button>\n\n<type>0</type>", "Android button layout")
+var taggedEvaluation = AyuMessageFilterEvaluation(matcher: AyuMessageFilterMatcher(filters: tagFilters))
+require(taggedEvaluation.shouldHide(text: "", metadata: buttonMessage, isBroadcastChannel: true), "buttons without text")
+require(taggedEvaluation.shouldHide(text: "", metadata: photoMessage, isBroadcastChannel: true), "uncaptioned photo")
+require(taggedEvaluation.shouldHide(text: "caption", metadata: AyuFilterMetadata(type: .video, buttons: []), isBroadcastChannel: true), "video with caption")
+require(!taggedEvaluation.shouldHide(text: "caption", metadata: plainMessage, isBroadcastChannel: true), "plain text does not match photo or buttons")
+require(!taggedEvaluation.shouldHide(text: "", metadata: photoMessage, isBroadcastChannel: false), "shared metadata rule respects chat preference")
+func checkMetadata(_ pattern: String, _ text: String, _ metadata: AyuFilterMetadata, regex: Bool = false, reversed: Bool = false) -> Bool {
+    let rule = AyuMessageFilterRule(text: pattern, reversed: reversed, isRegex: regex)
+    var evaluation = AyuMessageFilterEvaluation(matcher: AyuMessageFilterMatcher(filters: AyuMessageFilters(rules: [rule])))
+    return evaluation.shouldHide(text: text, metadata: metadata, isBroadcastChannel: true)
+}
+require(!checkMetadata("type", "Hi", plainMessage), "ordinary words ignore tag names")
+require(!checkMetadata("1", "Hi", photoMessage), "ordinary numbers ignore type IDs")
+require(!checkMetadata("Yes", "Hi", buttonMessage), "ordinary words ignore button captions")
+require(!checkMetadata("<button>", "<button>", plainMessage), "a typed button tag is not a real button")
+require(!checkMetadata("<type>1</type>", "<type>1</type>", plainMessage), "a typed photo tag is not a real photo")
+require(!checkMetadata("<type>1</type>", "", AyuFilterMetadata(type: .text, buttons: ["<type>1</type>"])), "a photo tag in a button title does not change the media type")
+require(!checkMetadata("<type>1</type>", "caption", AyuFilterMetadata(type: nil, buttons: []), reversed: true), "a reversed type selector skips unknown media")
+require(checkMetadata("<type>1</type>", "caption", plainMessage, reversed: true), "a reversed type selector still hides a known nonmatch")
+require(checkMetadata("<TyPe>1</tYpE>", "", photoMessage), "the photo selector honors case-insensitive matching")
+require(checkMetadata("<BUTTON>", "", buttonMessage), "the button selector honors case-insensitive matching")
+require(checkMetadata("<button>", "", buttonMessage), "literal button selector matches the actual markup")
+require(checkMetadata("<type>1</type>", "", photoMessage), "literal photo selector matches an uncaptioned image")
+require(checkMetadata("<type>1</type>", "<type>1</type>", plainMessage, regex: true), "Android regex still processes the full formatted string")
+require(checkMetadata("^Hi\\z", "Hi", buttonMessage, regex: true), "plain regex retains original end of input")
+require(!checkMetadata("keep", "", photoMessage, reversed: true), "uncaptioned media skips reversed text rules")
+require(checkMetadata("<button>", "Hi", plainMessage, reversed: true), "reversed button marker")
+require(checkMetadata("<button>Open https://example.org</button>", "", AyuFilterMetadata(type: .text, buttons: ["Open https://example.org"])), "link in button")
+require(!checkMetadata("<type>1</type>", "", AyuFilterMetadata(type: .music, buttons: [])), "music is not a photo")
+let mixedRules = [AyuMessageFilterRule(text: "<type>5</type>", isRegex: true), AyuMessageFilterRule(text: "^Hi\\z", isRegex: true)]
+var mixedEvaluation = AyuMessageFilterEvaluation(matcher: AyuMessageFilterMatcher(filters: AyuMessageFilters(rules: mixedRules)))
+require(mixedEvaluation.shouldHide(text: "Hi", metadata: photoMessage, isBroadcastChannel: true), "plain and tagged regex buffers remain separate")
+print("Android message metadata checks passed.")
+
+let scopedTagImport = try AyuAndroidFilterImport(data: JSONSerialization.data(withJSONObject: [
+    "version": 2,
+    "filters": [
+        androidRule(importedId, "<type>1</type>"),
+        androidRule(importedId, #"^<button>Open https://example\.org</button>$"#, dialogId: androidChat),
+        androidRule(conflictedId, "<button>(")
+    ],
+    "exclusions": [["dialogId": androidChat, "filterId": importedId]]
+]))
+let scopedTagPreview = scopedTagImport.preview(against: AyuMessageFilters(), peerIdsByDialogId: assignments)
+require(scopedTagPreview.invalidCount == 1 && scopedTagPreview.additions.count == 2, "malformed tag regex is skipped")
+let scopedTags = AyuAndroidFilterImport.applying(scopedTagPreview, to: AyuMessageFilters(enableSharedInChats: true))
+var scopedEvaluation = AyuMessageFilterEvaluation(matcher: AyuMessageFilterMatcher(filters: scopedTags))
+let linkButton = AyuFilterMetadata(type: .text, buttons: ["Open https://example.org"])
+require(scopedEvaluation.shouldHide(text: "", metadata: linkButton, isBroadcastChannel: false, peerId: chatId), "imported button URL in the assigned chat")
+require(!scopedEvaluation.shouldHide(text: "", metadata: linkButton, isBroadcastChannel: false, peerId: otherChatId), "button URL rule stays local")
+require(!scopedEvaluation.shouldHide(text: "", metadata: photoMessage, isBroadcastChannel: false, peerId: chatId), "imported photo exception in the assigned chat")
+require(scopedEvaluation.shouldHide(text: "", metadata: photoMessage, isBroadcastChannel: false, peerId: otherChatId), "shared photo rule outside the assigned chat")
+let scopedTagsAgain = scopedTagImport.preview(against: scopedTags, peerIdsByDialogId: assignments)
+require(scopedTagsAgain.additions.isEmpty && scopedTagsAgain.exclusionAdditions.isEmpty && scopedTagsAgain.duplicateCount == 3, "repeated tagged import is idempotent")
+
+var malformedTag = androidRule(importedId, "<type>3</type>")
+malformedTag.removeValue(forKey: "enabled")
+let malformedTagImport = try AyuAndroidFilterImport(data: JSONSerialization.data(withJSONObject: [
+    "version": 2,
+    "filters": [malformedTag],
+    "exclusions": [["dialogId": androidExclusionChat, "filterId": importedId]]
+]))
+let malformedTagPreview = malformedTagImport.preview(against: scopedTags, peerIdsByDialogId: assignments)
+require(malformedTagPreview.invalidCount == 1 && malformedTagPreview.exclusionCount == 1 && malformedTagPreview.exclusionAdditions.isEmpty, "a malformed shared row cannot attach its exception to an existing photo rule")
+for scope in [Int64(0), androidChat] {
+    var brokenRule = malformedTag
+    brokenRule["dialogId"] = scope
+    let brokenImport = try AyuAndroidFilterImport(data: JSONSerialization.data(withJSONObject: [
+        "version": 2,
+        "filters": [brokenRule],
+        "exclusions": [["dialogId": androidExclusionChat, "filterId": importedId]]
+    ]))
+    let brokenPreview = brokenImport.preview(against: scopedTags, peerIdsByDialogId: assignments)
+    require(brokenPreview.invalidCount == 1, "a malformed imported row is counted once")
+    require(brokenPreview.exclusionAdditions.count == (scope == 0 ? 0 : 1), "invalid scope blocks the exclusion, a distinct chat rule does not")
+}
+
+func importLinkTarget(_ value: String) -> String? {
+    guard let link = URL(string: value) else {
+        return nil
+    }
+    return AyuAndroidFilterImport.downloadURL(for: link)?.absoluteString
+}
+
+let linkPrefix = "tg://ayu/filters/import/"
+for path in ["dpaste.com/H4EN4D8C4.txt", "gist.githubusercontent.com/user/123abc/raw/rules-v2.json", "pastebin.com/raw/AbC123", "nekobin.com/raw/sample"] {
+    require(importLinkTarget(linkPrefix + path) == "https://" + path, "valid import link preserves the path")
+}
+require(importLinkTarget(linkPrefix + "DPASTE.COM/Foo.txt") == "https://dpaste.com/Foo.txt", "import host is case-insensitive")
+require(importLinkTarget("TG://AYU/filters/import/dpaste.com/Foo.txt") == "https://dpaste.com/Foo.txt", "scheme and host are case-insensitive")
+let longestPath = "dpaste.com/" + String(repeating: "a", count: 4096 - linkPrefix.utf8.count - "dpaste.com/".utf8.count)
+require(importLinkTarget(linkPrefix + longestPath) == "https://" + longestPath, "an import link exactly at the byte limit is accepted")
+require(importLinkTarget(linkPrefix + longestPath + "a") == nil, "one byte beyond the import limit is rejected")
+for path in [
+    "", "/dpaste.com/id", "dpaste.com", "dpaste.com/", "dpaste.com//id", "dpaste.com/./id", "dpaste.com/../id",
+    "dpaste.com/%2e%2e/id", "dpaste.com/a%2Fb", "dpaste.com/id?next=1", "dpaste.com/id#part",
+    "dpaste.com.example.org/id", "example.dpAste.com/id", "dpaste.com@other.example/id", "dpaste.com:8443/id",
+    "dpaste.com%40other.example/id", "https://dpaste.com/id", "gist.github.com/user/id", "127.0.0.1/id",
+    "dpaste.com/" + String(repeating: "a", count: 4096)
+] {
+    require(importLinkTarget(linkPrefix + path) == nil, "invalid target or path is rejected")
+}
+for prefix in ["https://ayu/filters/import/", "tg://other/filters/import/", "tg://ayu:443/filters/import/", "tg://ayu/other/import/", "tg://ayu/Filters/Import/", "tg://user@ayu/filters/import/"] {
+    require(importLinkTarget(prefix + "dpaste.com/id") == nil, "non-Ayu import prefix is rejected")
+}
+print("Android scoped metadata and import link checks passed.")
+
+// Exercise these paths in the standalone Swift check before building TelegramCore.
+func checkSharedExportAndPause() throws {
+    let sender: Int64 = 5_000_000_003
+    let authors = AyuMessageFilters(hiddenSenderIds: [sender, 7, 8])
+    let active = AyuMessageFilterEvaluation(matcher: AyuMessageFilterMatcher(filters: authors))
+    require(authors.hasEnabledRules, "hidden senders alone enable filtering")
+    require(active.shouldHideSender(authorId: sender, chatId: 1), "hidden sender in a group")
+    require(!active.shouldHideSender(authorId: sender, chatId: sender), "direct chat stays readable")
+    require(active.shouldHideSender(authorId: sender, chatId: sender, forwardedAuthorId: 7), "hidden forward source")
+    require(active.shouldHideSender(authorId: nil, chatId: sender, inlineBotId: 8), "hidden inline bot")
+
+    let phrase = AyuMessageFilterRule(text: "a.b", caseInsensitive: false, androidSourceId: UUID())
+    let regex = AyuMessageFilterRule(text: "^end$", isRegex: true, androidSourceId: UUID())
+    let scoped = AyuMessageFilterRule(peerId: 123, text: "local only")
+    let marker = AyuMessageFilterRule(text: "<button>")
+    let source = AyuMessageFilters(enabled: false, enableSharedInChats: true,
+                                   rules: [phrase, regex, scoped, marker],
+                                   exclusions: [AyuMessageFilterExclusion(filterId: regex.id, peerId: 123)],
+                                   hiddenSenderIds: authors.hiddenSenderIds)
+    let restored = try JSONDecoder().decode(AyuMessageFilters.self, from: JSONEncoder().encode(source))
+    let paused = AyuMessageFilterEvaluation(matcher: AyuMessageFilterMatcher(filters: restored))
+    require(restored == source && !restored.hasEnabledRules, "paused switch persists")
+    require(!paused.needsMetadata && !paused.hasHiddenSenders, "paused rules skip metadata and senders")
+    require(!restored.shouldHide(text: "a.b", peerId: 123, isBroadcastChannel: true), "paused text is visible")
+    let exported = try AyuAndroidFilterExport(sharedFrom: source)
+    require(exported.ruleCount == 2 && exported.convertedCount == 1 && exported.skippedCount == 1, "shared rows only")
+    require(exported.chatRuleCount == 1 && exported.exclusionCount == 1, "scoped data stays local")
+    let backup = try AyuAndroidFilterImport(data: exported.data)
+    let preview = backup.preview(against: source)
+    require(preview.duplicateCount == 2 && preview.conflictCount == 0, "v2 retains local origins on reimport")
+    require(AyuAndroidFilterImport.applying(preview, to: source) == source, "reimport preserves all local settings")
+    let fresh = AyuMessageFilters()
+    let imported = AyuAndroidFilterImport.applying(backup.preview(against: fresh), to: fresh)
+    require(imported.rules.count == 2 && imported.rules.allSatisfy { $0.androidSourceId == nil }, "private origins omitted")
+    require(imported.shouldHide(text: "a.b", peerId: 1, isBroadcastChannel: true), "escaped phrase matches")
+    require(!imported.shouldHide(text: "axb", peerId: 1, isBroadcastChannel: true), "escaped phrase stays literal")
+}
+try checkSharedExportAndPause()
+print("Android shared export, pause and hidden senders passed.")

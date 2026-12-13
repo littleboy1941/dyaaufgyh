@@ -671,7 +671,8 @@ extension PeerInfoScreenNode {
                         })))
                     }
                     
-                    if let cachedData = data.cachedData as? CachedUserData, canTranslateChats(context: strongSelf.context), cachedData.flags.contains(.translationHidden) {
+                    if let cachedData = data.cachedData as? CachedUserData, cachedData.flags.contains(.translationHidden),
+                       canTranslateChats(context: strongSelf.context) || data.ayuCanRestoreDeviceTranslation {
                         items.append(.action(ContextMenuActionItem(text: presentationData.strings.Conversation_ContextMenuTranslate, icon: { theme in
                             generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Translate"), color: theme.contextMenu.primaryColor)
                         }, action: { [weak self] _, f in

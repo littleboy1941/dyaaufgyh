@@ -76,7 +76,7 @@ extension ProfileSnapshot {
         var look: ProfileLook = .standard
         // Today strips a suspicious peer's emoji status before the header reads it: no status, no collectible look.
         let isSuspiciousPeer = cachedUserData?.isSuspiciousPeer ?? false
-        if let emojiStatus = peer.emojiStatus, !isSuspiciousPeer {
+        if let emojiStatus = (data.ayuProfileAppearancePeer ?? peer).emojiStatus, !isSuspiciousPeer {
             switch emojiStatus.content {
             case let .emoji(fileId):
                 emojiStatusFileId = fileId
@@ -85,19 +85,20 @@ extension ProfileSnapshot {
                 look = .colorful(ProfileBackdropColors(center: ProfileRGB(rgb24: innerColor), edge: ProfileRGB(rgb24: outerColor), text: ProfileRGB(rgb24: textColor)))
             }
         }
-        if case .standard = look, let profileColor = peer.profileColor {
+        if case .standard = look, let profileColor = data.ayuProfileAppearancePeer?.profileColor {
             let colors = context.peerNameColors.getProfile(profileColor, dark: presentationData.theme.overallDarkAppearance)
             look = profileColorLook(main: ProfileRGB(colors.main), secondary: colors.secondary.flatMap { ProfileRGB($0) })
         }
 
         let premiumConfiguration = PremiumConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
+        let localBadge = isMyProfile && peer.id == context.account.peerId && data.ayuLocalPremiumBadge
         let badges = profileBadges(
             isVerified: peer.isVerified,
             isFake: peer.isFake,
             isScam: peer.isScam,
             emojiStatusFileId: emojiStatusFileId,
-            isPremium: peer.isPremium,
-            isPremiumEnabled: !premiumConfiguration.isPremiumDisabled,
+            isPremium: peer.isPremium || localBadge,
+            isPremiumEnabled: !premiumConfiguration.isPremiumDisabled || localBadge,
             // Saved Messages' rule; My Profile shows the account's marks as today's (PeerInfoHeaderNode.swift:713).
             isOwnPeer: peer.id == context.account.peerId && !isMyProfile,
             isSuspiciousPeer: isSuspiciousPeer,
@@ -198,7 +199,7 @@ extension ProfileSnapshot {
                 sendsPaidMessages: cachedUserData?.sendPaidMessageStars != nil,
                 giftsDisallowed: cachedUserData?.disallowedGifts == TelegramDisallowedGifts.All,
                 walletAvailable: WalletConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 }).isAvailable && context.walletContext != nil,
-                canTranslateChat: canTranslateChats(context: context) && (cachedUserData?.flags.contains(.translationHidden) ?? false),
+                canTranslateChat: (canTranslateChats(context: context) || data.ayuCanRestoreDeviceTranslation) && (cachedUserData?.flags.contains(.translationHidden) ?? false),
                 autoDeleteSeconds: autoDeleteSeconds,
                 sharingDisabled: sharingDisabled,
                 canReport: peerInfoCanReportUser(user, accountPeerId: context.account.peerId)
@@ -209,6 +210,10 @@ extension ProfileSnapshot {
                 canTranslateBio: cachedUserData?.about.flatMap { $0.isEmpty ? nil : canTranslateText($0) } ?? false
             )
         )
+        if isMyProfile, peer.id == context.account.peerId, let tint = data.ayuLocalProfileNameTint {
+            let theme = presentationData.theme
+            self.localNameTint = ProfileRGB(tint.color(dark: theme.overallDarkAppearance, against: theme.list.blocksBackgroundColor))
+        }
         self.hasCommunity = data.linkedCommunityData != nil
         self.firstName = user.firstName ?? ""
         self.lastName = user.lastName ?? ""

@@ -10,6 +10,7 @@ public enum ProfileAction: Equatable {
     // Messaging and calls
     case openChat
     case searchInChat
+    case openDeletedMessageArchive
     case call(isVideo: Bool)
 
     // Notifications

@@ -1184,7 +1184,7 @@ final class ProfileScreenComponent: Component {
                 self.snapshot?.editPhoto.isUploadingCustom = true
             }
             // The pattern behind the avatar: only on a coloured page (a profile colour or a collectible), as today's cover.
-            self.core.updateHeaderPattern(peer: component.data?.peer, isSuspiciousPeer: (component.data?.cachedData as? CachedUserData)?.isSuspiciousPeer ?? false)
+            self.core.updateHeaderPattern(peer: component.data?.ayuProfileAppearancePeer, isSuspiciousPeer: (component.data?.cachedData as? CachedUserData)?.isSuspiciousPeer ?? false)
             // A forum root's topic exceptions (the controller subscribes; Mute's menu lists them, slice 5b).
             if let count = self.controller?.actionEnvironment.forumTopicNotificationExceptions.count, count > 0 {
                 self.snapshot?.notification.topicExceptionCount = count
@@ -1416,6 +1416,20 @@ final class ProfileScreenComponent: Component {
                 } else if let infoFooter = content.infoFooter, let footer = ProfileScreenComponent.botComment(infoFooter, rowsContext: botRowsContext) {
                     stackSections.append(ProfileSectionStackView.Section(id: "infoFooter", header: nil, rows: [], footer: footer))
                     stackFooters["infoFooter"] = infoFooter
+                }
+                if self.controller?.actionEnvironment.ayuDeletedMessageArchivePeerId != nil {
+                    let id = "ayuDeletedMessageArchive"
+                    let title = "Архив удалённых"
+                    let row = ProfileInfoCardView.Row(
+                        id: id,
+                        label: "",
+                        value: NSAttributedString(string: title, font: Font.regular(botRowsContext.fontSize), textColor: ProfileInfoCardView.Colors.textSentinels.accentAction),
+                        isAction: true,
+                        hasTap: true,
+                        accessibilityLabel: title
+                    )
+                    stackSections.append(ProfileSectionStackView.Section(id: id, header: nil, rows: [row], footer: nil))
+                    actionRowActions[id] = .openDeletedMessageArchive
                 }
                 for section in content.sections {
                     var rows: [ProfileInfoCardView.Row] = []

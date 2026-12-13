@@ -37,9 +37,17 @@ extension ChatControllerImpl {
     
     func openMessageReactionContextMenu(message: EngineMessage, sourceView: ContextExtractedContentContainingView, gesture: ContextGesture?, value: MessageReaction.Reaction) {
         if message.areReactionsTags(accountPeerId: self.context.account.peerId) {
-            if !self.presentationInterfaceState.isPremium {
+            let local = self.ayuSavedReactions
+            if !self.presentationInterfaceState.isPremium && local == nil {
                 self.presentTagPremiumPaywall()
                 return
+            }
+            let tagData: Signal<SavedMessageTags?, NoError>
+            if let local {
+                guard value != .stars else { return }
+                tagData = .single(local.tags)
+            } else {
+                tagData = self.context.engine.stickers.savedMessageTagData()
             }
             
             let reactionFile: Signal<TelegramMediaFile?, NoError>
@@ -58,7 +66,7 @@ extension ChatControllerImpl {
             }
             
             let _ = (combineLatest(queue: .mainQueue(),
-                self.context.engine.stickers.savedMessageTagData(),
+                tagData,
                 reactionFile
             )
             |> take(1)
@@ -95,7 +103,7 @@ extension ChatControllerImpl {
                             return
                         }
                         
-                        let _ = (self.context.engine.stickers.savedMessageTagData()
+                        let _ = (tagData
                         |> take(1)
                         |> deliverOnMainQueue).start(next: { [weak self] savedMessageTags in
                             guard let self else {
@@ -110,7 +118,11 @@ extension ChatControllerImpl {
                                 }
                                 
                                 if let value {
-                                    let _ = self.context.engine.stickers.setSavedMessageTagTitle(reaction: reaction, title: value.isEmpty ? nil : value).start()
+                                    if local != nil {
+                                        let _ = self.context.engine.ayuRenameSavedReaction(reaction, title: value).startStandalone()
+                                    } else if self.ayuSavedReactions == nil {
+                                        let _ = self.context.engine.stickers.setSavedMessageTagTitle(reaction: reaction, title: value.isEmpty ? nil : value).start()
+                                    }
                                 }
                             })
                             self.interfaceInteraction?.presentController(promptController, nil)
@@ -120,7 +132,7 @@ extension ChatControllerImpl {
                 
                 if case .pinnedMessages = self.subject {
                 } else {
-                    if self.presentationInterfaceState.historyFilter?.customTag != tag {
+                    if self.presentationInterfaceState.historyFilter?.customTag != tag && (local == nil || self.presentationInterfaceState.search?.domain != .tag(value)) {
                         items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.Chat_ReactionContextMenu_FilterByTag, icon: { theme in
                             return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/TagFilter"), color: theme.contextMenu.primaryColor)
                         }, action: { [weak self] _, a in
@@ -128,9 +140,13 @@ extension ChatControllerImpl {
                                 a(.default)
                                 return
                             }
-                            self.chatDisplayNode.historyNode.frozenMessageForScrollingReset = message.id
-                            self.interfaceInteraction?.updateHistoryFilter { _ in
-                                return ChatPresentationInterfaceState.HistoryFilter(customTag: tag, isActive: true)
+                            if local != nil {
+                                self.ayuFilterSavedReaction(value)
+                            } else if self.ayuSavedReactions == nil {
+                                self.chatDisplayNode.historyNode.frozenMessageForScrollingReset = message.id
+                                self.interfaceInteraction?.updateHistoryFilter { _ in
+                                    return ChatPresentationInterfaceState.HistoryFilter(customTag: tag, isActive: true)
+                                }
                             }
                             
                             a(.default)
@@ -145,7 +161,11 @@ extension ChatControllerImpl {
                     guard let self else {
                         return
                     }
-                    self.controllerInteraction?.updateMessageReaction(message._asMessage(), .reaction(value), true, nil)
+                    if local != nil {
+                        let _ = self.context.engine.ayuUpdateSavedReaction(messageId: message.id, value: value, removeOnly: true).startStandalone()
+                    } else if self.ayuSavedReactions == nil {
+                        self.controllerInteraction?.updateMessageReaction(message._asMessage(), .reaction(value), true, nil)
+                    }
                 })))
                 
                 self.canReadHistory.set(false)

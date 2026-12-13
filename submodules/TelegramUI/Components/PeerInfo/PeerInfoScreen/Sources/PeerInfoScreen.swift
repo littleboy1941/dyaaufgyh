@@ -252,6 +252,10 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
     let switchToMediaTarget: PeerInfoSwitchToMediaTarget?
     let switchToGiftsTarget: PeerInfoSwitchToGiftsTarget?
     let sharedMediaFromForumTopic: (EnginePeer.Id, Int64)?
+    private var ayuDeletedMessageArchivePeerId: EnginePeer.Id? {
+        return peerInfoDeletedMessageArchivePeerId(data: self.data, accountPeerId: self.context.account.peerId, chatLocation: self.chatLocation, sharedMediaFromForumTopic: self.sharedMediaFromForumTopic)
+    }
+
     /// Whether a user's header is the one of the chat with the user (Search, no Message): not from a channel's
     /// direct-messages thread with the user (`peerInfoHeaderIsInUserChat`).
     var headerIsInUserChat: Bool {
@@ -5762,7 +5766,18 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
             insets.left += sideInsets.sectionLeft
             insets.right += sideInsets.sectionRight
             
-            let items = self.isSettings ? settingsItems(data: self.data, context: self.context, presentationData: self.presentationData, interaction: self.interaction, isExpanded: self.headerNode.isAvatarExpanded) : infoItems(data: self.data, context: self.context, presentationData: self.presentationData, interaction: self.interaction, reactionSourceMessageId: self.reactionSourceMessageId, canDeleteReaction: self.canDeleteReaction, callMessages: self.callMessages, chatLocation: self.chatLocation, isOpenedFromChat: self.isOpenedFromChat, isMyProfile: self.isMyProfile)
+            var items = self.isSettings ? settingsItems(data: self.data, context: self.context, presentationData: self.presentationData, interaction: self.interaction, isExpanded: self.headerNode.isAvatarExpanded) : infoItems(data: self.data, context: self.context, presentationData: self.presentationData, interaction: self.interaction, reactionSourceMessageId: self.reactionSourceMessageId, canDeleteReaction: self.canDeleteReaction, callMessages: self.callMessages, chatLocation: self.chatLocation, isOpenedFromChat: self.isOpenedFromChat, isMyProfile: self.isMyProfile)
+            if !self.isSettings && self.ayuDeletedMessageArchivePeerId != nil {
+                let id = AnyHashable("ayuDeletedMessageArchive")
+                let row = PeerInfoScreenDisclosureItem(id: id, text: "Архив удалённых", action: { [weak self] in
+                    guard let self, let peerId = self.ayuDeletedMessageArchivePeerId else {
+                        return
+                    }
+                    self.controller?.push(ayuDeletedMessagesController(context: self.context, peerId: peerId))
+                })
+                let index = items.firstIndex(where: { $0.0 == AnyHashable(InfoSection.peerMembers) }) ?? items.endIndex
+                items.insert((id, [row]), at: index)
+            }
             
             contentHeight += headerHeight
             if !((self.isSettings || self.isMyProfile) && self.state.isEditing) {
@@ -5794,7 +5809,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                              
                 let sectionWidth = layout.size.width - insets.left - insets.right
                 if isFirstSection && sectionItems.first is PeerInfoScreenHeaderItem && !self.state.isEditing {
-                    if self.data?.peer?.profileColor == nil && !self.headerNode.hasBottomStrip {
+                    if self.data?.ayuProfileAppearancePeer?.profileColor == nil && !self.headerNode.hasBottomStrip {
                         contentHeight -= 16.0
                     }
                 }

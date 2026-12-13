@@ -34,8 +34,8 @@ public func chatComposerInsertTextOnUsersBehalf(_ text: NSAttributedString, rich
 
 /// The avatar context menu's Mention: inserts `peer`'s mention at the composer's selection and brings
 /// the keyboard up (`.none` → `.text`).
-public func chatComposerInsertMention(_ peer: EnginePeer, richTextInputNode: ChatRichTextInputNode?, interfaceInteraction: ChatPanelInterfaceInteraction?) {
-    if let richTextInputNode, let mention = chatTextInputMentionText(peer: peer), richTextInputNode.insertTextOnUsersBehalf(mention) {
+public func chatComposerInsertMention(_ peer: EnginePeer, richTextInputNode: ChatRichTextInputNode?, interfaceInteraction: ChatPanelInterfaceInteraction?, addComma: Bool = false) {
+    if let richTextInputNode, let mention = chatTextInputMentionText(peer: peer, addComma: addComma), richTextInputNode.insertTextOnUsersBehalf(mention) {
         // The text is in; only the input mode is left. Handing back the state unchanged pushes nothing
         // into the composer, whether or not the chat has caught up with the insert yet.
         interfaceInteraction?.updateTextInputStateAndMode { current, inputMode in
@@ -48,6 +48,6 @@ public func chatComposerInsertMention(_ peer: EnginePeer, richTextInputNode: Cha
         if inputMode == .none {
             inputMode = .text
         }
-        return (chatTextInputAddMentionAttribute(current, peer: peer), inputMode)
+        return (chatTextInputAddMentionAttribute(current, peer: peer, addComma: addComma), inputMode)
     }
 }

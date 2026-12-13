@@ -68,6 +68,7 @@ swift_library(
         "//submodules/TelegramNotices:TelegramNotices",
         "//submodules/TelegramCallsUI:TelegramCallsUI",
         "//submodules/TextFormat:TextFormat",
+        "//submodules/TinyThumbnail:TinyThumbnail",
         "//submodules/MediaPlayer:UniversalMediaPlayer",
         "//submodules/UrlEscaping:UrlEscaping",
         "//submodules/UrlHandling:UrlHandling",

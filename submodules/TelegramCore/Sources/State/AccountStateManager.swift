@@ -1240,6 +1240,12 @@ public final class AccountStateManager {
         }
     }
     
+    var ayuIncomingArchiveIds: Signal<[MessageId], NoError> {
+        return self.impl.signalWith { impl, subscriber in
+            return impl.eventHub.ayuIncomingArchiveIds.start(next: subscriber.putNext, error: subscriber.putError, completed: subscriber.putCompletion)
+        }
+    }
+
     public var notificationMessages: Signal<[([Message], PeerGroupId, Bool, MessageHistoryThreadData?)], NoError> {
         return self.impl.signalWith { impl, subscriber in
             return impl.notificationMessages.start(next: subscriber.putNext, error: subscriber.putError, completed: subscriber.putCompletion)

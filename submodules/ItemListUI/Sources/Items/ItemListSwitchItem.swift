@@ -39,6 +39,8 @@ public class ItemListSwitchItem: ListViewItem, ItemListItem {
     let updated: (Bool) -> Void
     let activatedWhileDisabled: () -> Void
     let action: (() -> Void)?
+    /// Optional action on the label. Set before handing the item to the list.
+    public var longTapAction: (() -> Void)? = nil
     public let tag: ItemListItemTag?
     
     public init(presentationData: ItemListPresentationData, systemStyle: ItemListSystemStyle = .legacy, icon: UIImage? = nil, title: String, text: String? = nil, textColor: TextColor = .primary, titleBadgeComponent: AnyComponent<Empty>? = nil, value: Bool, type: ItemListSwitchItemNodeType = .regular, enableInteractiveChanges: Bool = true, enabled: Bool = true, displayLocked: Bool = false, disableLeadingInset: Bool = false, maximumNumberOfLines: Int = 1, noCorners: Bool = false, sectionId: ItemListSectionId, style: ItemListStyle, updated: @escaping (Bool) -> Void, activatedWhileDisabled: @escaping () -> Void = {}, action: (() -> Void)? = nil, tag: ItemListItemTag? = nil) {
@@ -650,6 +652,21 @@ public class ItemListSwitchItemNode: ListViewItemNode, ItemListItemNode {
         }
     }
     
+    override public var canBeLongTapped: Bool {
+        return self.item?.longTapAction != nil
+    }
+
+    override public func visibleForSelection(at point: CGPoint) -> Bool {
+        if self.canBeLongTapped && self.switchNode.frame.contains(point) {
+            return false
+        }
+        return super.visibleForSelection(at: point)
+    }
+
+    override public func longTapped() {
+        self.item?.longTapAction?()
+    }
+
     override public func accessibilityActivate() -> Bool {
         guard let item = self.item else {
             return false

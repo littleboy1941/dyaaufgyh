@@ -61,6 +61,35 @@ func isUndisplayedForumTopicRoot(_ message: Message, location: ChatLocation, add
     return false
 }
 
+extension ChatLocation {
+    // Topics inherit their parent chat's rules and exclusions. Comments,
+    // channel direct messages and custom feeds are different locations.
+    var ayuFilterPeerId: EnginePeer.Id? {
+        switch self {
+        case let .peer(id):
+            return id.namespace == Namespaces.Peer.SecretChat ? nil : id
+        case let .replyThread(thread) where thread.isForumPost && !thread.isMonoforumPost:
+            return thread.peerId
+        default:
+            return nil
+        }
+    }
+}
+
+func ayuBlockedMessageAuthor(_ message: Message, chatPeerId: PeerId) -> PeerId? {
+    guard message.id.peerId == chatPeerId, EngineMessage(message).ayuCanFilterContent,
+          let authorId = message.author?.id, authorId.namespace == Namespaces.Peer.CloudUser else {
+        return nil
+    }
+    if chatPeerId.namespace == Namespaces.Peer.CloudGroup {
+        return authorId
+    }
+    if let channel = message.peers[chatPeerId] as? TelegramChannel, case .group = channel.info {
+        return authorId
+    }
+    return nil
+}
+
 func chatHistoryEntriesForView(
     currentState: ChatHistoryEntriesForViewState,
     context: AccountContext,
@@ -89,7 +118,13 @@ func chatHistoryEntriesForView(
     dynamicAdMessages: [Message],
     isMusicPlaylist: Bool,
     pinToTopStableId: EngineMessage.StableId?,
-    ayuMessageFilters: AyuMessageFilterMatcher?
+    ayuMessageFilters: AyuMessageFilterMatcher?,
+    ayuLocalAlbums: [MessageId: [EngineMessage]],
+    ayuBlockedAuthors: Set<PeerId>,
+    ayuArchiveRows: [AyuChatArchiveRow],
+    ayuArchiveIgnoredDates: ClosedRange<Int32>?,
+    ayuArchiveIgnoredIds: Set<MessageId>,
+    ayuSavedReactions: AyuSavedReactions? = nil
 ) -> ([ChatHistoryEntry], ChatHistoryEntriesForViewState) {
     var currentState = currentState
     
@@ -170,9 +205,41 @@ func chatHistoryEntriesForView(
     }
     
     var count = 0
-    var ayuFilterEvaluation = ayuMessageFilters.map { AyuMessageFilterEvaluation(matcher: $0) }
+    // Decide visibility before grouping. A caption can be the last part of the
+    // album to load, and the same view can be rebuilt after a caption edit.
+    var ayuHiddenIds = Set<MessageId>()
+    var ayuBlockedIds = Set<MessageId>()
+    if !associatedData.isCopyProtectionEnabled, let peerId = location.ayuFilterPeerId,
+       ayuMessageFilters != nil || !ayuBlockedAuthors.isEmpty {
+        var candidates: [EngineMessage] = []
+        for entry in view.entries {
+            let message = entry.message
+            guard message.id.peerId == peerId, !pendingRemovedMessages.contains(message.id), updatingMedia[message.id] == nil else {
+                continue
+            }
+            let candidate = EngineMessage(message)
+            if let topicId = location.threadId, candidate.ayuFilterThreadId != topicId {
+                continue
+            }
+            if !ayuBlockedAuthors.isEmpty, let author = ayuBlockedMessageAuthor(message, chatPeerId: peerId), ayuBlockedAuthors.contains(author) {
+                ayuBlockedIds.insert(message.id)
+            }
+            if ayuMessageFilters != nil {
+                candidates.append(candidate)
+            }
+        }
+        if let ayuMessageFilters {
+            var evaluation = AyuMessageFilterEvaluation(matcher: ayuMessageFilters)
+            ayuHiddenIds = evaluation.hiddenMessageIds(in: candidates, localAlbums: ayuLocalAlbums, ignoreSibling: { id in
+                return pendingRemovedMessages.contains(id) || updatingMedia[id] != nil
+            })
+        }
+    }
     loop: for entry in view.entries {
         var message = entry.message.withAppliedEphemeralReplacementMessage()
+        if let ayuSavedReactions {
+            message = ayuSavedReactions.applying(to: message)
+        }
         var isRead = entry.isRead
         
         var pinToTop = false
@@ -263,20 +330,27 @@ func chatHistoryEntriesForView(
         }
     
         if groupMessages || reverseGroupedMessages {
+            let selection: ChatHistoryMessageSelection
+            if let selectedMessages {
+                selection = .selectable(selected: selectedMessages.contains(message.id), num: nil)
+            } else {
+                selection = .none
+            }
+            var isCentered = false
+            if case let .messageOptions(_, _, info) = associatedData.subject, case let .link(link) = info {
+                isCentered = link.isCentered
+            }
+            var attributes = ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)
+            if ayuBlockedIds.contains(message.id) {
+                attributes.ayuFilterPlaceholder = "Сообщение от заблокированного пользователя"
+            } else if ayuHiddenIds.contains(message.id) {
+                attributes.ayuFilterPlaceholder = "Сообщение скрыто фильтром"
+            }
+            if attributes.ayuFilterPlaceholder != nil {
+                attributes.contentTypeHint = .generic
+                attributes.isPlaying = false
+            }
             if let messageGroupingKey = message.groupingKey {
-                let selection: ChatHistoryMessageSelection
-                if let selectedMessages = selectedMessages {
-                    selection = .selectable(selected: selectedMessages.contains(message.id), num: nil)
-                } else {
-                    selection = .none
-                }
-                
-                var isCentered = false
-                if case let .messageOptions(_, _, info) = associatedData.subject, case let .link(link) = info {
-                    isCentered = link.isCentered
-                }
-                
-                let attributes = ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)
                 
                 let groupStableId = currentState.messageGroupStableId(messageStableId: message.stableId, groupId: messageGroupingKey, isLocal: Namespaces.Message.allLocal.contains(message.id.namespace))
                 var found = false
@@ -309,7 +383,6 @@ func chatHistoryEntriesForView(
                     }
                 }
                 if !found {
-                    var attributes = attributes
                     if groupMessages {
                         // Alone so far: keep the identity of the album entry it becomes once another of
                         // the album's messages loads. Not when albums are split into messages below.
@@ -318,35 +391,6 @@ func chatHistoryEntriesForView(
                     entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, attributes))
                 }
             } else {
-                let selection: ChatHistoryMessageSelection
-                if let selectedMessages = selectedMessages {
-                    selection = .selectable(selected: selectedMessages.contains(message.id), num: nil)
-                } else {
-                    selection = .none
-                }
-                
-                var isCentered = false
-                if case let .messageOptions(_, _, info) = associatedData.subject, case let .link(link) = info {
-                    isCentered = link.isCentered
-                }
-                
-                var attributes = ChatMessageEntryAttributes(rank: adminRank, isContact: entry.attributes.authorIsContact, contentTypeHint: contentTypeHint, updatingMedia: updatingMedia[message.id], isPlaying: message.index == associatedData.currentlyPlayingMessageId, isCentered: isCentered, authorStoryStats: message.author.flatMap { view.peerStoryStats[$0.id] }, displayContinueThreadFooter: false, pinToTop: pinToTop)
-                // Hide only the body. The list still needs the full row and message index for pagination.
-                if ayuFilterEvaluation != nil, case let .peer(peerId) = location,
-                   message.id.peerId == peerId, message.id.namespace == Namespaces.Message.Cloud,
-                   message.flags.contains(.Incoming), message.media.isEmpty, !message.text.isEmpty,
-                   !message.hasMediaViewTimer, case .generic = contentTypeHint, attributes.updatingMedia == nil,
-                   !message.attributes.contains(where: { $0 is EphemeralMessageAttribute || $0 is ReplyMarkupMessageAttribute || $0 is AyuDeletedMessageAttribute }) {
-                    let isBroadcastChannel: Bool
-                    if let channel = (chatPeer ?? message.peers[peerId]) as? TelegramChannel, case .broadcast = channel.info {
-                        isBroadcastChannel = true
-                    } else {
-                        isBroadcastChannel = false
-                    }
-                    if ayuFilterEvaluation?.shouldHide(text: message.text, isBroadcastChannel: isBroadcastChannel) == true {
-                        attributes.ayuFilterPlaceholder = "Сообщение скрыто фильтром"
-                    }
-                }
                 entries.append(.MessageEntry(message, presentationData, isRead, entry.location, selection, attributes))
             }
         } else {
@@ -942,6 +986,47 @@ func chatHistoryEntriesForView(
     
     if isMusicPlaylist && entries.count == 1 {
         return ([], currentState)
+    }
+
+    // Merge after grouping, read markers and service rows. Nothing in this
+    // projection can affect the real history, unread counts or album identity.
+    if !ayuArchiveRows.isEmpty, !view.isLoading, !presentationData.isPreview,
+       !associatedData.isCopyProtectionEnabled, let peerId = location.ayuFilterPeerId {
+        let hasLowerLimit = view.earlierId != nil || view.holeEarlier
+        let hasUpperLimit = view.laterId != nil || view.holeLater
+        if !view.entries.isEmpty || (!hasLowerLimit && !hasUpperLimit) {
+            var lower = hasLowerLimit ? view.entries.first?.message.index : nil
+            let upper = hasUpperLimit ? view.entries.last?.message.index : nil
+            var excluded = pendingRemovedMessages.union(ayuArchiveIgnoredIds)
+            var hiddenGroups: [Int64: Set<Int64?>] = [:]
+            for entry in view.entries {
+                let message = entry.message
+                excluded.insert(message.id)
+                guard message.id.peerId == peerId else { continue }
+                if message.media.contains(where: { ($0 as? TelegramMediaAction)?.action == .historyCleared }) {
+                    lower = max(lower ?? message.index, message.index)
+                }
+                if let key = message.groupingKey, ayuHiddenIds.contains(message.id) || ayuBlockedIds.contains(message.id) {
+                    hiddenGroups[key, default: []].insert(EngineMessage(message).ayuFilterThreadId)
+                }
+            }
+            var merged: [ChatHistoryEntry] = []
+            var cursor = entries.startIndex
+            for row in ayuArchiveRows {
+                guard row.belongsToWindow(peerId: peerId, threadId: location.threadId, lower: lower, upper: upper,
+                                           excluding: excluded, ignoredDates: ayuArchiveIgnoredDates) else { continue }
+                if let key = row.groupingKey, hiddenGroups[key]?.contains(row.threadId) == true { continue }
+                excluded.insert(row.index.id)
+                let local = ChatHistoryEntry.AyuArchiveEntry(row, presentationData)
+                while cursor < entries.endIndex && entries[cursor] < local {
+                    merged.append(entries[cursor])
+                    cursor += 1
+                }
+                merged.append(local)
+            }
+            merged.append(contentsOf: entries[cursor...])
+            entries = merged
+        }
     }
     
     if reverse {

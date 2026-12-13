@@ -72,7 +72,7 @@ extension ChatListV2Screen {
                     }
                 }
                 var folder: (Int32, String)?
-                if let filterId = self.shared.selectedFolder.filterId, let entry = self.shared.folders?.tabEntries.first(where: { $0.id == .filter(filterId) }), case let .filter(_, text, _) = entry {
+                if let filterId = self.shared.selectedFolder.filterId, let entry = self.shared.folders?.tabEntries.first(where: { $0.id == .filter(filterId) }), case let .filter(_, text, _, _) = entry {
                     folder = (filterId, text.text)
                 }
                 // Opened from a topic icon tag, the search shows its topics rather than ask for a query (the search's

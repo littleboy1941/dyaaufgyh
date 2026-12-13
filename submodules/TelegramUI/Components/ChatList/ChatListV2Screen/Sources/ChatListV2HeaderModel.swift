@@ -171,6 +171,9 @@ final class ChatListV2HeaderModel {
         switch location {
         case .chatList:
             if !hideNetworkActivityStatus {
+                let ghostIndicator = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+                |> map { $0.ghostMode && $0.ghostShowIndicator }
+                |> distinctUntilChanged
                 self.titleDisposable = combineLatest(queue: .mainQueue(),
                     networkState,
                     hasProxy,
@@ -179,8 +182,9 @@ final class ChatListV2HeaderModel {
                     isReorderingTabs,
                     peerStatus,
                     presentationDataSignal,
-                    storyPostingAvailable
-                ).startStrict(next: { [weak self] networkState, proxy, passcode, stateAndFilterId, isReorderingTabs, peerStatus, presentationData, storyPostingAvailable in
+                    storyPostingAvailable,
+                    ghostIndicator
+                ).startStrict(next: { [weak self] networkState, proxy, passcode, stateAndFilterId, isReorderingTabs, peerStatus, presentationData, storyPostingAvailable, showsGhostIndicator in
                     guard let self else {
                         return
                     }
@@ -192,7 +196,8 @@ final class ChatListV2HeaderModel {
                         isReorderingTabs: isReorderingTabs,
                         peerStatus: peerStatus,
                         presentationData: presentationData,
-                        storyPostingAvailable: storyPostingAvailable
+                        storyPostingAvailable: storyPostingAvailable,
+                        showsGhostIndicator: showsGhostIndicator
                     )
                 })
             } else {
@@ -630,9 +635,10 @@ final class ChatListV2HeaderModel {
         isReorderingTabs: Bool,
         peerStatus: NetworkStatusTitle.Status?,
         presentationData: PresentationData,
-        storyPostingAvailable: Bool
+        storyPostingAvailable: Bool,
+        showsGhostIndicator: Bool
     ) {
-        let defaultTitle: String
+        var defaultTitle: String
         switch location {
         case let .chatList(groupId):
             if groupId == .root {
@@ -644,6 +650,9 @@ final class ChatListV2HeaderModel {
             defaultTitle = ""
         case .savedMessagesChats:
             defaultTitle = ""
+        }
+        if showsGhostIndicator && !defaultTitle.isEmpty {
+            defaultTitle += " 👻"
         }
         let previousEditingAndNetworkState = self.previousEditingAndNetworkStateValue.swap((stateAndFilterId.state.editing, networkState))
         

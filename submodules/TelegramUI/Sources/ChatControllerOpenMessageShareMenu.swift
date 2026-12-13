@@ -13,7 +13,8 @@ import ReactionSelectionNode
 import TopMessageReactions
 
 func chatShareToSavedMessagesAdditionalView(_ chatController: ChatControllerImpl, reactionItems: [ReactionItem], correlationIds: [Int64]) -> (() -> UndoOverlayControllerAdditionalView?)? {
-    if !chatController.presentationInterfaceState.isPremium {
+    let local = !chatController.context.isPremium && !chatController.presentationInterfaceState.isPremium && chatController.context.ayuLocalPremium
+    if !chatController.presentationInterfaceState.isPremium && !local {
         return nil
     }
     if correlationIds.count < 1 {
@@ -33,8 +34,11 @@ func chatShareToSavedMessagesAdditionalView(_ chatController: ChatControllerImpl
                 let messageIds = correlationIds.compactMap { correlationId in
                     return chatController.context.engine.messages.synchronouslyLookupCorrelationId(correlationId: correlationId)
                 }
-                if messageIds.isEmpty {
+                if messageIds.isEmpty || (local && messageIds.count != correlationIds.count) {
                     return []
+                }
+                if local {
+                    return messageIds.allSatisfy({ $0.peerId == chatController.context.account.peerId && $0.namespace == Namespaces.Message.Cloud }) ? messageIds : []
                 }
                 
                 let exactResult = view.entries.compactMap { entry -> EngineMessage.Id? in
@@ -58,32 +62,41 @@ func chatShareToSavedMessagesAdditionalView(_ chatController: ChatControllerImpl
                     return
                 }
                 if !messageIds.isEmpty {
-                    let _ = chatController.context.engine.messages.setMessageReactions(ids: messageIds, reactions: [updateReaction])
-                    
-                    var isBuiltinReaction = false
-                    if case .builtin = updateReaction {
-                        isBuiltinReaction = true
+                    let applied: Signal<Bool, NoError>
+                    if local {
+                        applied = chatController.context.engine.ayuSetSavedReaction(ids: Set(messageIds), reaction: updateReaction, selected: true)
+                    } else {
+                        guard chatController.context.isPremium && chatController.presentationInterfaceState.isPremium else { return }
+                        chatController.context.engine.messages.setMessageReactions(ids: messageIds, reactions: [updateReaction])
+                        applied = .single(true)
                     }
-                    let presentationData = chatController.context.sharedContext.currentPresentationData.with { $0 }
-                    chatController.present(UndoOverlayController(presentationData: presentationData, content: .messageTagged(context: chatController.context, isSingleMessage: messageIds.count == 1, customEmoji: file, isBuiltinReaction: isBuiltinReaction, customUndoText: presentationData.strings.Chat_ToastMessageTagged_Action), elevatedLayout: false, position: .top, animateInAsReplacement: false, action: { [weak chatController] action in
-                        if (action == .info || action == .undo), let chatController {
-                            let _ = (chatController.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: chatController.context.account.peerId))
-                            |> deliverOnMainQueue).start(next: { [weak chatController] peer in
-                                guard let chatController else {
-                                    return
-                                }
-                                guard let peer else {
-                                    return
-                                }
-                                guard let navigationController = chatController.navigationController as? NavigationController else {
-                                    return
-                                }
-                                chatController.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: navigationController, context: chatController.context, chatLocation: .peer(peer), forceOpenChat: true))
-                            })
-                            return false
+                    let _ = (applied |> deliverOnMainQueue).startStandalone(next: { [weak chatController] success in
+                        guard success, let chatController else { return }
+                        var isBuiltinReaction = false
+                        if case .builtin = updateReaction {
+                            isBuiltinReaction = true
                         }
-                        return false
-                    }), in: .current)
+                        let presentationData = chatController.context.sharedContext.currentPresentationData.with { $0 }
+                        chatController.present(UndoOverlayController(presentationData: presentationData, content: .messageTagged(context: chatController.context, isSingleMessage: messageIds.count == 1, customEmoji: file, isBuiltinReaction: isBuiltinReaction, customUndoText: presentationData.strings.Chat_ToastMessageTagged_Action), elevatedLayout: false, position: .top, animateInAsReplacement: false, action: { [weak chatController] action in
+                            if (action == .info || action == .undo), let chatController {
+                                let _ = (chatController.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: chatController.context.account.peerId))
+                                |> deliverOnMainQueue).start(next: { [weak chatController] peer in
+                                    guard let chatController else {
+                                        return
+                                    }
+                                    guard let peer else {
+                                        return
+                                    }
+                                    guard let navigationController = chatController.navigationController as? NavigationController else {
+                                        return
+                                    }
+                                    chatController.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: navigationController, context: chatController.context, chatLocation: .peer(peer), forceOpenChat: true))
+                                })
+                                return false
+                            }
+                            return false
+                        }), in: .current)
+                    })
                 }
             })
         })
@@ -190,7 +203,8 @@ extension ChatControllerImpl {
 
                 let reactionItems: Signal<[ReactionItem], NoError>
                 if savedMessages {
-                    reactionItems = tagMessageReactions(context: self.context, subPeerId: self.chatLocation.threadId.flatMap(EnginePeer.Id.init))
+                    // The source thread is unrelated to the Saved Messages destination.
+                    reactionItems = tagMessageReactions(context: self.context, subPeerId: nil)
                 } else {
                     reactionItems = .single([])
                 }

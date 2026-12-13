@@ -99,9 +99,10 @@ func chatMessageDisplaySendMessageOptions(selfController: ChatControllerImpl, no
         hasPremium,
         editMessages,
         ChatSendMessageContextScreen.initialData(context: selfController.context, currentMessageEffectId: currentMessageEffect?.id),
-        alwaysUseAI
+        alwaysUseAI,
+        selfController.context.engine.data.get(TelegramEngine.EngineData.Item.Configuration.Ayu())
     )
-    |> deliverOnMainQueue).startStandalone(next: { [weak selfController] peerView, effectItems, availableMessageEffects, hasPremium, editMessages, initialData, alwaysUseAI in
+    |> deliverOnMainQueue).startStandalone(next: { [weak selfController] peerView, effectItems, availableMessageEffects, hasPremium, editMessages, initialData, alwaysUseAI, ayuSettings in
         guard let selfController, let peer = peerViewMainPeer(peerView) else {
             return
         }
@@ -257,6 +258,24 @@ func chatMessageDisplaySendMessageOptions(selfController: ChatControllerImpl, no
                 }
             }
             
+            let sendWithSound: ((ChatSendMessageActionSheetControllerSendParameters) -> Void)?
+            if peerId != selfController.context.account.peerId,
+               [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(peerId.namespace),
+               mediaPreview == nil, selfController.presentationInterfaceState.interfaceState.mediaDraftState == nil,
+               ayuSettings.ayuSendsSilentlyByDefault(in: peerId) {
+                sendWithSound = { [weak selfController] parameters in
+                    guard let selfController else {
+                        return
+                    }
+                    selfController.chatDisplayNode.maybeSendEphemeralMessage(sendNormally: { [weak selfController] in
+                        selfController?.presentPaidMessageAlertIfNeeded(count: 1, completion: { [weak selfController] postpone in
+                            selfController?.chatDisplayNode.sendCurrentMessage(silentPosting: false, postpone: postpone, messageEffect: parameters.effect.flatMap(ChatSendMessageEffect.init), forceSound: true)
+                        })
+                    })
+                }
+            } else {
+                sendWithSound = nil
+            }
             let controller = makeChatSendMessageActionSheetController(
                 initialData: initialData,
                 context: selfController.context,
@@ -284,7 +303,8 @@ func chatMessageDisplaySendMessageOptions(selfController: ChatControllerImpl, no
                     hasTimers: false,
                     sendPaidMessageStars: selfController.presentationInterfaceState.sendPaidMessageStars,
                     isMonoforum: selfController.presentationInterfaceState.renderedPeer?.peer?.isMonoForum ?? false,
-                    aiRewrite: aiRewrite
+                    aiRewrite: aiRewrite,
+                    sendWithSound: sendWithSound
                 )),
                 hasEntityKeyboard: hasEntityKeyboard,
                 gesture: gesture,

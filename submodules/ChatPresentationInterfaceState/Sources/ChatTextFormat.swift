@@ -177,17 +177,25 @@ public func chatTextInputRemoveDateAttribute(_ state: ChatTextInputState, select
     }
 }
 
-/// The text the avatar context menu's Mention inserts for `peer`: `@username ` for a peer with a
-/// username, otherwise its name as a mention entity followed by a space; nil when it has neither.
+/// A space after an inline bot name starts the bot query. A comma would turn it into regular text.
+public func chatTextInputMentionSuffix(peer: EnginePeer, addComma: Bool) -> String {
+    if case let .user(user) = peer, user.botInfo?.inlinePlaceholder != nil {
+        return " "
+    }
+    return addComma ? ", " : " "
+}
+
+/// A mention is a username or a name entity. Keep punctuation outside that entity.
 /// One definition for both paths — `chatTextInputAddMentionAttribute` (the legacy state transform) and
 /// the rich editor's insert through the node (`chatComposerInsertMention`).
-public func chatTextInputMentionText(peer: EnginePeer) -> NSAttributedString? {
+public func chatTextInputMentionText(peer: EnginePeer, addComma: Bool = false) -> NSAttributedString? {
+    let suffix = chatTextInputMentionSuffix(peer: peer, addComma: addComma)
     if let addressName = peer.addressName, !addressName.isEmpty {
-        return NSAttributedString(string: "@\(addressName) ")
+        return NSAttributedString(string: "@\(addressName)\(suffix)")
     } else if !peer.compactDisplayTitle.isEmpty {
         let replacementText = NSMutableAttributedString()
         replacementText.append(NSAttributedString(string: peer.compactDisplayTitle, attributes: [ChatTextInputAttributes.textMention: ChatTextInputTextMentionAttribute(peerId: peer.id)]))
-        replacementText.append(NSAttributedString(string: " "))
+        replacementText.append(NSAttributedString(string: suffix))
         return replacementText
     } else {
         return nil
@@ -197,8 +205,8 @@ public func chatTextInputMentionText(peer: EnginePeer) -> NSAttributedString? {
 /// The LEGACY composer's Mention: rewrites the flat text. On the rich editor this retypes every block
 /// as body, so the chat reaches this only when the input node declines the insert
 /// (`chatComposerInsertMention`); the legacy node's flat state is its whole content.
-public func chatTextInputAddMentionAttribute(_ state: ChatTextInputState, peer: EnginePeer) -> ChatTextInputState {
-    guard let replacementText = chatTextInputMentionText(peer: peer) else {
+public func chatTextInputAddMentionAttribute(_ state: ChatTextInputState, peer: EnginePeer, addComma: Bool = false) -> ChatTextInputState {
+    guard let replacementText = chatTextInputMentionText(peer: peer, addComma: addComma) else {
         return state
     }
     let inputText = NSMutableAttributedString(attributedString: state.inputText)

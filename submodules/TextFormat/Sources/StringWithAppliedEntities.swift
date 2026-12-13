@@ -240,6 +240,11 @@ func entityRangeInSubstitutedString(_ range: NSRange, in string: NSMutableAttrib
     return rangeWideningSplitSurrogatePairs(range, in: string.mutableString)
 }
 
+/// Render 4033 links without rewriting the draft or the stored attributes.
+func ayuDisplayEmojiLinks(text: String, entities: [MessageTextEntity]) -> [MessageTextEntity] {
+    return AyuEmojiLinks.display(text: text, entities: entities)
+}
+
 /// Attaches `ChatTextInputAttributes.customEmoji` to the ranges covered by `.CustomEmoji` entities.
 ///
 /// Only for strings that were *not* produced by `stringWithAppliedEntities` — that function already
@@ -269,6 +274,13 @@ public func stringWithAppliedCustomEmojiEntities(_ string: NSAttributedString, e
 }
 
 public func stringWithAppliedEntities(_ text: String, entities: [MessageTextEntity], strings: PresentationStrings? = nil, dateTimeFormat: PresentationDateTimeFormat? = nil, baseColor: UIColor, linkColor: UIColor, baseQuoteTintColor: UIColor? = nil, baseQuoteSecondaryTintColor: UIColor? = nil, baseQuoteTertiaryTintColor: UIColor? = nil, codeBlockTitleColor: UIColor? = nil, codeBlockAccentColor: UIColor? = nil, codeBlockBackgroundColor: UIColor? = nil, codeBlockFillColor: UIColor? = nil, baseFont: UIFont, linkFont: UIFont, boldFont: UIFont, italicFont: UIFont, boldItalicFont: UIFont, fixedFont: UIFont, blockQuoteFont: UIFont, blockFonts: ChatMessageTextFonts? = nil, underlineLinks: Bool = true, external: Bool = false, message: EngineRawMessage?, entityFiles: [EngineMedia.Id: TelegramMediaFile] = [:], adjustQuoteFontSize: Bool = false, cachedMessageSyntaxHighlight: CachedMessageSyntaxHighlight? = nil, codeSyntaxPalette: MessageSyntaxHighlightPalette? = nil, paragraphAlignment: NSTextAlignment? = nil) -> NSAttributedString {
+    // Interpret older Goldagram emoji links only while drawing the original cloud message.
+    // Drafts, quotes, translations, external copies and outgoing entities keep their original URLs.
+    var entities = entities
+    if !external, let message, message.id.namespace == Namespaces.Message.Cloud,
+       message.id.peerId.namespace != Namespaces.Peer.SecretChat, message.text == text {
+        entities = ayuDisplayEmojiLinks(text: text, entities: entities)
+    }
     let baseQuoteTintColor = baseQuoteTintColor ?? baseColor
     
     var nsString: NSString?

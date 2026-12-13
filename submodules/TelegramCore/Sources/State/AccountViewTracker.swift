@@ -852,7 +852,15 @@ public final class AccountViewTracker {
                             guard let peer = transaction.getPeer(peerId), let inputPeer = apiInputPeer(peer) else {
                                 return .complete()
                             }
-                            return account.network.request(Api.functions.messages.getMessagesViews(peer: inputPeer, id: messageIds.map { $0.id }, increment: .boolTrue))
+                            let incrementViews: Api.Bool
+                            if let channel = peer as? TelegramChannel, case .broadcast = channel.info,
+                               transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self)?.ghostSuppressesChannelViewReports == true {
+                                // Keep refreshing the counts and reply metadata without counting this view.
+                                incrementViews = .boolFalse
+                            } else {
+                                incrementViews = .boolTrue
+                            }
+                            return account.network.request(Api.functions.messages.getMessagesViews(peer: inputPeer, id: messageIds.map { $0.id }, increment: incrementViews))
                             |> map(Optional.init)
                             |> `catch` { _ -> Signal<Api.messages.MessageViews?, NoError> in
                                 return .single(nil)
@@ -1024,6 +1032,25 @@ public final class AccountViewTracker {
                     if let account = self.account {
                         let signal = (account.postbox.transaction { transaction -> Signal<Void, NoError> in
                             if let peer = transaction.getPeer(peerId), let inputPeer = apiInputPeer(peer) {
+                                var messageIds = messageIds
+                                if peerId != account.peerId,
+                                   transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self)?.ghostSuppressesAutomaticLiveLocationViewReports == true {
+                                    // This batch is scheduled by the history's visibility callback, independently of opening media.
+                                    messageIds.removeAll { id in
+                                        guard id.namespace == Namespaces.Message.Cloud,
+                                              let message = transaction.getMessage(id), message.flags.contains(.Incoming),
+                                              !message.isEphemeral, !message.isSelfExpiring, !message.containsSecretMedia,
+                                              !message.effectiveMedia.contains(where: { $0 is TelegramMediaPaidContent }) else {
+                                            return false
+                                        }
+                                        return message.effectiveMedia.contains { media in
+                                            (media as? TelegramMediaMap)?.liveBroadcastingTimeout != nil
+                                        }
+                                    }
+                                }
+                                guard !messageIds.isEmpty else {
+                                    return .complete()
+                                }
                                 let request: Signal<Bool, MTRpcError>
                                 switch inputPeer {
                                 case .inputPeerChat, .inputPeerSelf, .inputPeerUser:

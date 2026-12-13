@@ -164,6 +164,53 @@ func applyMediaResourceChanges(from: RichTextMessageAttribute, to: RichTextMessa
     applyMediaResourceChanges(from: from.instantPage.blocks, fromMedia: from.instantPage.rawMedia, to: to.instantPage.blocks, toMedia: to.instantPage.rawMedia, postbox: postbox, force: force, skipPreviews: skipPreviews)
 }
 
+private func hasLocalStickerHistoryExclusion(_ attributes: [MessageAttribute]) -> Bool {
+    return attributes.contains(where: {
+        $0 is AutoremoveTimeoutMessageAttribute || $0 is AutoclearTimeoutMessageAttribute
+            || $0 is EphemeralMessageAttribute || $0 is EphemeralOutgoingMessageAttribute
+            || $0 is EphemeralReplacementMessageAttribute || $0 is GuestChatMessageAttribute
+            || $0 is ForwardSourceInfoAttribute || $0 is RestrictedContentMessageAttribute || $0 is MediaSpoilerMessageAttribute
+    })
+}
+
+private func confirmedStickerForLocalHistory(transaction: Transaction, accountPeerId: PeerId, message: Message, updatedId: MessageId, media: [Media], attributes: [MessageAttribute], isCopyProtected: Bool) -> TelegramMediaFile? {
+    let peerId = message.id.peerId
+    let peerNamespace = peerId.namespace
+    let sentMedia = media.isEmpty ? message.media : media
+    guard sentMedia.count == 1, let file = sentMedia.first as? TelegramMediaFile, file.ayuLocalRecentStickerPack != nil,
+          message.id.namespace == Namespaces.Message.Local, updatedId.namespace == Namespaces.Message.Cloud,
+          updatedId.peerId == peerId, updatedId.id > 0, peerId != accountPeerId, !message.flags.contains(.Incoming),
+          peerNamespace == Namespaces.Peer.CloudUser || peerNamespace == Namespaces.Peer.CloudGroup || peerNamespace == Namespaces.Peer.CloudChannel,
+          !isCopyProtected, !message.isCopyProtected(), !message.isEphemeral, !message.isSelfExpiring,
+          !message.containsSecretMedia, !hasLocalStickerHistoryExclusion(message.attributes), !hasLocalStickerHistoryExclusion(attributes),
+          let peer = transaction.getPeer(peerId), !peer.isCopyProtectionEnabled else {
+        return nil
+    }
+    if let cached = transaction.getPeerCachedData(peerId: peerId) as? CachedUserData,
+       cached.flags.contains(.copyProtectionEnabled) || cached.flags.contains(.myCopyProtectionEnabled) {
+        return nil
+    }
+
+    return file
+}
+
+private func rememberSentStickersLocally(transaction: Transaction, files: [TelegramMediaFile]) {
+    guard !files.isEmpty, transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self)?.keepLocalRecentStickers == true else {
+        return
+    }
+
+    for file in files {
+        guard let entry = CodableEntry(RecentMediaItem(file)) else {
+            continue
+        }
+        transaction.addOrMoveToFirstPositionOrderedItemListItem(
+            collectionId: Namespaces.OrderedItemList.AyuLocalRecentStickers,
+            item: OrderedItemListEntry(id: RecentMediaItemId(file.fileId).rawValue, contents: entry),
+            removeTailIfCountExceeds: 50
+        )
+    }
+}
+
 func applyUpdateMessage(postbox: Postbox, stateManager: AccountStateManager, message: Message, cacheReferenceKey: CachedSentMediaReferenceKey?, result: Api.Updates, accountPeerId: PeerId, pendingMessageEvent: @escaping (PeerPendingMessageDelivered) -> Void) -> Signal<Void, NoError> {
     return postbox.transaction { transaction -> Void in
         let messageId: Int32?
@@ -233,6 +280,7 @@ func applyUpdateMessage(postbox: Postbox, stateManager: AccountStateManager, mes
         let channelPts = result.channelPts
         
         var sentStickers: [TelegramMediaFile] = []
+        var localRecentStickers: [TelegramMediaFile] = []
         var sentGifs: [TelegramMediaFile] = []
         
         if let updatedTimestamp {
@@ -240,6 +288,7 @@ func applyUpdateMessage(postbox: Postbox, stateManager: AccountStateManager, mes
         }
         
         var updatedMessage: StoreMessage?
+        var deliveredReadThread: (peerId: PeerId, threadId: Int64?)?
         
         var bubbleUpEmojiOrStickersets: [ItemCollectionId] = []
         
@@ -249,6 +298,8 @@ func applyUpdateMessage(postbox: Postbox, stateManager: AccountStateManager, mes
             let text: String
             let forwardInfo: StoreMessageForwardInfo?
             let threadId: Int64?
+            var isConfirmedCopyProtected = false
+            var confirmedMediaHasTimer = false
             
             var namespace = Namespaces.Message.Cloud
             if message.id.namespace == Namespaces.Message.ScheduledLocal {
@@ -261,9 +312,11 @@ func applyUpdateMessage(postbox: Postbox, stateManager: AccountStateManager, mes
                 text = updatedMessage.text
                 forwardInfo = updatedMessage.forwardInfo
                 threadId = updatedMessage.threadId
+                isConfirmedCopyProtected = updatedMessage.flags.contains(.CopyProtected)
             } else if case let .updateShortSentMessage(updateShortSentMessageData) = result {
                 let (_, _, _, _, _, apiMedia, entities, ttlPeriod) = (updateShortSentMessageData.flags, updateShortSentMessageData.id, updateShortSentMessageData.pts, updateShortSentMessageData.ptsCount, updateShortSentMessageData.date, updateShortSentMessageData.media, updateShortSentMessageData.entities, updateShortSentMessageData.ttlPeriod)
-                let (mediaValue, _, nonPremium, hasSpoiler, _, _) = textMediaAndExpirationTimerFromApiMedia(apiMedia, currentMessage.id.peerId)
+                let (mediaValue, expirationTimer, nonPremium, hasSpoiler, _, _) = textMediaAndExpirationTimerFromApiMedia(apiMedia, currentMessage.id.peerId)
+                confirmedMediaHasTimer = (expirationTimer ?? 0) > 0
                 if let mediaValue = mediaValue {
                     media = [mediaValue]
                 } else {
@@ -375,6 +428,10 @@ func applyUpdateMessage(postbox: Postbox, stateManager: AccountStateManager, mes
             }
             
             if forwardInfo == nil {
+                if !confirmedMediaHasTimer,
+                   let file = confirmedStickerForLocalHistory(transaction: transaction, accountPeerId: accountPeerId, message: currentMessage, updatedId: updatedId, media: media, attributes: attributes, isCopyProtected: isConfirmedCopyProtected) {
+                    localRecentStickers.append(file)
+                }
                 inner: for media in media {
                     if let file = media as? TelegramMediaFile {
                         for attribute in file.attributes {
@@ -443,6 +500,12 @@ func applyUpdateMessage(postbox: Postbox, stateManager: AccountStateManager, mes
                 }
             }
 
+            if currentMessage.id.namespace == Namespaces.Message.Local, updatedId.namespace == Namespaces.Message.Cloud,
+               currentMessage.scheduleTime == nil, !confirmedMediaHasTimer, currentMessage.flags.intersection(.IsIncomingMask).isEmpty,
+               ayuGhostCanReadAfterInteraction(attributes: currentMessage.attributes, media: currentMessage.media),
+               ayuGhostCanReadAfterInteraction(attributes: attributes, media: media) {
+                deliveredReadThread = (updatedId.peerId, threadId ?? currentMessage.threadId)
+            }
             let updatedMessageValue = StoreMessage(id: storedId, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: updatedTimestamp ?? currentMessage.timestamp, flags: [], tags: tags, globalTags: globalTags, localTags: localTags, forwardInfo: forwardInfo, authorId: currentMessage.author?.id, text: text, attributes: attributes, media: media)
             updatedMessage = updatedMessageValue
             
@@ -483,6 +546,7 @@ func applyUpdateMessage(postbox: Postbox, stateManager: AccountStateManager, mes
                 transaction.addOrMoveToFirstPositionOrderedItemListItem(collectionId: Namespaces.OrderedItemList.CloudRecentStickers, item: OrderedItemListEntry(id: RecentMediaItemId(file.fileId).rawValue, contents: entry), removeTailIfCountExceeds: 20)
             }
         }
+        rememberSentStickersLocally(transaction: transaction, files: localRecentStickers)
         for file in sentGifs {
             if !file.hasLinkedStickers {
                 if let entry = CodableEntry(RecentMediaItem(file)) {
@@ -496,6 +560,9 @@ func applyUpdateMessage(postbox: Postbox, stateManager: AccountStateManager, mes
         
         stateManager.addUpdates(result)
         stateManager.addUpdateGroups([.ensurePeerHasLocalState(id: message.id.peerId)])
+        if let deliveredReadThread {
+            ayuGhostReadAfterInteraction(transaction: transaction, stateManager: stateManager, peerId: deliveredReadThread.peerId, threadId: deliveredReadThread.threadId)
+        }
         
         if let updatedMessage, case let .Id(id) = updatedMessage.id {
             pendingMessageEvent(PeerPendingMessageDelivered(
@@ -574,6 +641,7 @@ func applyUpdateGroupMessages(postbox: Postbox, stateManager: AccountStateManage
         let latestPreviousId = mapping.map({ $0.0.id }).max()
         
         var sentStickers: [TelegramMediaFile] = []
+        var localRecentStickers: [TelegramMediaFile] = []
         var sentGifs: [TelegramMediaFile] = []
         
         var updatedGroupingKey: [Int64 : [MessageId]] = [:]
@@ -650,6 +718,10 @@ func applyUpdateGroupMessages(postbox: Postbox, stateManager: AccountStateManage
                 }
                 
                 if storeForwardInfo == nil {
+                    if updatedMessage.forwardInfo == nil,
+                       let file = confirmedStickerForLocalHistory(transaction: transaction, accountPeerId: stateManager.accountPeerId, message: currentMessage, updatedId: updatedId, media: media, attributes: attributes, isCopyProtected: updatedMessage.flags.contains(.CopyProtected)) {
+                        localRecentStickers.append(file)
+                    }
                     inner: for media in message.media {
                         if let file = media as? TelegramMediaFile {
                             for attribute in file.attributes {
@@ -701,6 +773,7 @@ func applyUpdateGroupMessages(postbox: Postbox, stateManager: AccountStateManage
                 transaction.addOrMoveToFirstPositionOrderedItemListItem(collectionId: Namespaces.OrderedItemList.CloudRecentStickers, item: OrderedItemListEntry(id: RecentMediaItemId(file.fileId).rawValue, contents: entry), removeTailIfCountExceeds: 20)
             }
         }
+        rememberSentStickersLocally(transaction: transaction, files: localRecentStickers)
         for file in sentGifs {
             if !file.hasLinkedStickers {
                 if let entry = CodableEntry(RecentMediaItem(file)) {
@@ -713,6 +786,16 @@ func applyUpdateGroupMessages(postbox: Postbox, stateManager: AccountStateManage
         }
         stateManager.addUpdates(result)
         stateManager.addUpdateGroups([.ensurePeerHasLocalState(id: messages[0].id.peerId)])
+        if namespace == Namespaces.Message.Cloud, mapping.count == messages.count, let first = mapping.first,
+           mapping.allSatisfy({ message, _, updatedMessage in
+               message.id.namespace == Namespaces.Message.Local && message.scheduleTime == nil
+                   && message.flags.intersection(.IsIncomingMask).isEmpty
+                   && message.id.peerId == first.0.id.peerId && message.threadId == first.0.threadId
+                   && ayuGhostCanReadAfterInteraction(attributes: message.attributes, media: message.media)
+                   && ayuGhostCanReadAfterInteraction(attributes: updatedMessage.attributes, media: updatedMessage.media)
+           }) {
+            ayuGhostReadAfterInteraction(transaction: transaction, stateManager: stateManager, peerId: first.0.id.peerId, threadId: first.2.threadId ?? first.0.threadId)
+        }
         
         pendingMessageEvents(mapping.compactMap { message, _, updatedMessage -> PeerPendingMessageDelivered? in
             guard case let .Id(id) = updatedMessage.id else {

@@ -16,6 +16,7 @@ import PresentationDataUtils
 import UrlWhitelist
 import OpenUserGeneratedUrl
 import DebugSettingsUI
+import SettingsUI
 import MessageWidget
 
 public struct ParsedSecureIdUrl {
@@ -379,6 +380,67 @@ func openExternalUrlImpl(context: AccountContext, urlContext: OpenURLContext, ur
     openCheckedExternalUrl(context: context, urlContext: urlContext, url: url, forceExternal: forceExternal, presentationData: presentationData, navigationController: navigationController, dismissInput: dismissInput)
 }
 
+private func openAyuLink(context: AccountContext, url: URL, navigationController: NavigationController) {
+    guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+          components.user == nil, components.password == nil, components.port == nil,
+          components.query == nil, components.fragment == nil else {
+        return
+    }
+    let path = components.percentEncodedPath
+    switch path {
+    case "", "/", "/settings", "/preferences", "/prefs":
+        navigationController.pushViewController(ayuGoldagramSettingsController(context: context))
+    case "/db_import", "/db_export":
+        // The link can only open the chat picker. The file action stays explicit.
+        if let controller = navigationController.topViewController as? ViewController {
+            openAyuDeletedMessagesPicker(context: context, from: controller)
+        }
+    case "/push", "/pushes":
+        navigationController.pushViewController(notificationsAndSoundsController(context: context, exceptionsList: nil))
+    case "/save", "/saving":
+        navigationController.pushViewController(ayuGoldagramSettingsController(context: context, showSaving: true))
+    case "/filters":
+        navigationController.pushViewController(ayuMessageFiltersController(context: context))
+    default:
+        guard let controller = navigationController.topViewController as? ViewController else {
+            return
+        }
+        if path.hasPrefix("/filters/import/") {
+            presentAyuAndroidFilterImportLink(context: context, from: controller, url: url)
+            return
+        }
+        // Android uses a signed dialog id. A negative id may identify a basic group
+        // or a channel. Only open a unique local chat, never resolve the id online.
+        let prefix = "/filter/"
+        guard path.hasPrefix(prefix), let dialogId = Int64(path.dropFirst(prefix.count)),
+              path == prefix + String(dialogId), dialogId != 0, dialogId.magnitude < (1 << 52) else {
+            return
+        }
+        let id = EnginePeer.Id.Id._internalFromInt64Value(abs(dialogId))
+        let namespaces = dialogId > 0 ? [Namespaces.Peer.CloudUser] : [Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel]
+        let ids = namespaces.map { EnginePeer.Id(namespace: $0, id: id) }
+        guard !ids.contains(context.account.peerId) else {
+            return
+        }
+        let indices = EngineDataMap(ids.map { TelegramEngine.EngineData.Item.Messages.ChatListIndex(id: $0) })
+        let _ = (context.engine.data.get(indices)
+        |> deliverOnMainQueue).start(next: { [weak navigationController, weak controller] result in
+            guard let navigationController, let controller, navigationController.topViewController === controller else {
+                return
+            }
+            let known = ids.filter { (result[$0] ?? nil) != nil }
+            guard known.count == 1, let peerId = known.first else {
+                let message = known.isEmpty ? "Чат не найден в этом аккаунте." : "У нескольких чатов одинаковый ID. Откройте фильтры из нужного чата."
+                controller.present(textAlertController(context: context, title: "Фильтры чата", text: message, actions: [
+                    TextAlertAction(type: .defaultAction, title: context.sharedContext.currentPresentationData.with { $0 }.strings.Common_OK, action: {})
+                ]), in: .window(.root))
+                return
+            }
+            navigationController.pushViewController(ayuMessageFiltersController(context: context, peerId: peerId.toInt64()))
+        })
+    }
+}
+
 private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURLContext, url: String, forceExternal: Bool, presentationData: PresentationData, navigationController: NavigationController?, dismissInput: @escaping () -> Void) {
     if forceExternal || url.lowercased().hasPrefix("tel:") || url.lowercased().hasPrefix("calshow:") {
         if url.lowercased().hasPrefix("tel:+888") {
@@ -435,6 +497,13 @@ private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURL
     )
     
     let continueHandling: () -> Void = {
+        if parsedUrl.scheme?.lowercased() == "tg", parsedUrl.host?.lowercased() == "ayu" {
+            if let navigationController {
+                dismissInput()
+                openAyuLink(context: context, url: parsedUrl, navigationController: navigationController)
+            }
+            return
+        }
         if let scheme = parsedUrl.scheme, (scheme == "tg" || scheme == context.sharedContext.applicationBindings.appSpecificScheme) {
             if parsedUrl.host == "tonsite" {
                 if let value = URL(string: "tonsite:/" + parsedUrl.path) {

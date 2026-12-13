@@ -164,6 +164,18 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
         return hasPremium
     }
 
+    // Preserve the server-provided limits and the secret chat keyboard.
+    fileprivate static func ayuHasPremiumForEmoji(context: AccountContext, chatPeerId: EnginePeer.Id?, premiumIfSavedMessages: Bool) -> Signal<Bool, NoError> {
+        return combineLatest(
+            hasPremium(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: premiumIfSavedMessages),
+            context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        )
+        |> map { hasPremium, settings in
+            return hasPremium || (settings.localPremium && chatPeerId?.namespace != Namespaces.Peer.SecretChat)
+        }
+        |> distinctUntilChanged
+    }
+
     public static func inputData(
         context: AccountContext,
         chatPeerId: PeerId?,
@@ -194,12 +206,17 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
             chatPeerId: chatPeerId,
             hasSearch: hasSearch,
             forceHasPremium: forceHasPremium,
+            ayuAllowLocalPremium: chatPeerId?.namespace != Namespaces.Peer.SecretChat,
             hideBackground: hideBackground,
             maskEdge: maskEdge
         )
 
         let stickerNamespaces: [ItemCollectionId.Namespace] = [Namespaces.ItemCollection.CloudStickerPacks]
-        let stickerOrderedItemListCollectionIds: [Int32] = [Namespaces.OrderedItemList.CloudSavedStickers, Namespaces.OrderedItemList.CloudRecentStickers, Namespaces.OrderedItemList.CloudAllPremiumStickers]
+        var stickerOrderedItemListCollectionIds: [Int32] = [Namespaces.OrderedItemList.CloudSavedStickers, Namespaces.OrderedItemList.CloudRecentStickers, Namespaces.OrderedItemList.CloudAllPremiumStickers]
+        if let chatPeerId, chatPeerId != context.account.peerId,
+           [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(chatPeerId.namespace) {
+            stickerOrderedItemListCollectionIds.append(Namespaces.OrderedItemList.AyuLocalRecentStickers)
+        }
 
         let strings = context.sharedContext.currentPresentationData.with({ $0 }).strings
 
@@ -582,7 +599,7 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                         guard let strongSelf = self else {
                             return
                         }
-                        let _ = strongSelf.context.engine.accountData.setEmojiStatus(file: file, expirationDate: nil).start()
+                        let _ = strongSelf.context.engine.ayuSetPickerStatus(file: file).start()
 
                         var animateInAsReplacement = false
                         if let currentUndoOverlayController = strongSelf.currentUndoOverlayController {
@@ -652,8 +669,8 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
             performItemAction: { [weak self, weak interaction] groupId, item, _, _, _, _ in
                 let _ = (
                 combineLatest(
-                    ChatEntityKeyboardInputNode.hasPremium(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: true),
-                    ChatEntityKeyboardInputNode.hasPremium(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: false)
+                    ChatEntityKeyboardInputNode.ayuHasPremiumForEmoji(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: true),
+                    ChatEntityKeyboardInputNode.ayuHasPremiumForEmoji(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: false)
                 )
                 |> take(1)
                 |> deliverOnMainQueue).start(next: { hasPremium, hasGlobalPremium in
@@ -938,14 +955,7 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                             }
                         }
 
-                        let hasPremium = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
-                        |> map { peer -> Bool in
-                            guard case let .user(user) = peer else {
-                                return false
-                            }
-                            return user.isPremium
-                        }
-                        |> distinctUntilChanged
+                        let hasPremium = ChatEntityKeyboardInputNode.ayuHasPremiumForEmoji(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: true)
 
                         let resultSignal = combineLatest(
                             signal,
@@ -1266,7 +1276,7 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                             }
                         })
                     } else {
-                        if file.isPremiumSticker && !hasPremium {
+                        if file.isPremiumSticker && !hasPremium && !context.ayuLocalEmojiEnabled(in: chatPeerId) {
                             let controller = PremiumIntroScreen(context: context, source: .stickers)
                             interaction.getNavigationController()?.pushViewController(controller)
 
@@ -1282,6 +1292,11 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                             reference = .savedSticker(media: file)
                         } else if groupId == AnyHashable("recent") {
                             reference = .recentSticker(media: file)
+                        } else if groupId == AnyHashable(EmojiPagerContentComponent.ayuLocalRecentStickerGroupId) {
+                            guard let packReference = file.ayuLocalRecentStickerPack else {
+                                return
+                            }
+                            reference = .stickerPack(stickerPack: packReference, media: file)
                         } else {
                             reference = .standalone(media: file)
                         }
@@ -1368,13 +1383,20 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                 guard let interaction else {
                     return
                 }
-                if groupId == AnyHashable("recent") {
+                let isLocalRecent = groupId == AnyHashable(EmojiPagerContentComponent.ayuLocalRecentStickerGroupId)
+                if groupId == AnyHashable("recent") || isLocalRecent {
                     var presentationData = context.sharedContext.currentPresentationData.with { $0 }
                     if let forceTheme = interaction.forceTheme {
                         presentationData = presentationData.withUpdated(theme: forceTheme)
                     }
-                    let contextController = makeEmojiClearGroupContextController(presentationData: presentationData, title: presentationData.strings.Stickers_ClearRecent, sourceView: sourceView, sourceRect: sourceRect, action: {
-                        let _ = context.engine.stickers.clearRecentlyUsedStickers().start()
+                    let strings = presentationData.strings
+                    let title = isLocalRecent ? (strings.baseLanguageCode == "ru" ? "Очистить локальную историю" : "Clear Local History") : strings.Stickers_ClearRecent
+                    let contextController = makeEmojiClearGroupContextController(presentationData: presentationData, title: title, sourceView: sourceView, sourceRect: sourceRect, action: {
+                        if isLocalRecent {
+                            let _ = context.engine.stickers.clearAyuLocalRecentStickers().start()
+                        } else {
+                            let _ = context.engine.stickers.clearRecentlyUsedStickers().start()
+                        }
                     })
                     interaction.presentGlobalOverlayController(contextController, nil)
                 } else if groupId == AnyHashable("featuredTop") {
@@ -2432,7 +2454,7 @@ public final class EntityInputView: UIInputView, LegacyMessageInputPanelInputVie
                 if forceHasPremium {
                     hasPremium = .single(true)
                 } else {
-                    hasPremium = ChatEntityKeyboardInputNode.hasPremium(context: context, chatPeerId: nil, premiumIfSavedMessages: false) |> take(1) |> deliverOnMainQueue
+                    hasPremium = ChatEntityKeyboardInputNode.ayuHasPremiumForEmoji(context: context, chatPeerId: nil, premiumIfSavedMessages: false) |> take(1) |> deliverOnMainQueue
                 }
                 let _ = hasPremium.start(next: { hasPremium in
                     guard let strongSelf = self else {
@@ -2569,7 +2591,8 @@ public final class EntityInputView: UIInputView, LegacyMessageInputPanelInputVie
             areUnicodeEmojiEnabled: true,
             areCustomEmojiEnabled: areCustomEmojiEnabled,
             chatPeerId: nil,
-            forceHasPremium: forceHasPremium
+            forceHasPremium: forceHasPremium,
+            ayuAllowLocalPremium: true
         ).start(next: { value in
             emojiComponent = value
             semaphore.signal()
@@ -2597,6 +2620,7 @@ public final class EntityInputView: UIInputView, LegacyMessageInputPanelInputVie
                     areCustomEmojiEnabled: areCustomEmojiEnabled,
                     chatPeerId: nil,
                     forceHasPremium: forceHasPremium,
+                    ayuAllowLocalPremium: true,
                     hideBackground: hideBackground
                 ) |> map { emojiComponent -> ChatEntityKeyboardInputNode.InputData in
                     return ChatEntityKeyboardInputNode.InputData(
@@ -2838,15 +2862,12 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                 let chatPeerId = strongSelf.chatPeerId
 
                 if file.isCustomEmoji {
-                    return context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: accountPeerId)) |> map { peer -> Bool in
-                        var hasPremium = false
-                        if case let .user(user) = peer, user.isPremium {
-                            hasPremium = true
-                        }
-                        return hasPremium
-                    }
+                    return combineLatest(
+                        ChatEntityKeyboardInputNode.ayuHasPremiumForEmoji(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: true),
+                        ChatEntityKeyboardInputNode.hasPremium(context: context, chatPeerId: nil, premiumIfSavedMessages: false)
+                    ) |> take(1)
                     |> deliverOnMainQueue
-                    |> map { [weak itemLayer] hasPremium -> (UIView, CGRect, PeekControllerContent)? in
+                    |> map { [weak itemLayer] hasPremium, ayuRealPremium -> (UIView, CGRect, PeekControllerContent)? in
                         guard let strongSelf = self, let itemLayer = itemLayer else {
                             return nil
                         }
@@ -2900,7 +2921,7 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                                         return
                                     }
 
-                                    if hasPremium {
+                                    if ayuRealPremium || context.ayuLocalPremium {
                                         setStatus(file)
                                     } else {
                                         var replaceImpl: ((ViewController) -> Void)?
@@ -2954,7 +2975,7 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                             if case let .user(user) = peer, user.isPremium {
                                 hasPremium = true
                             }
-                            return hasPremium
+                            return hasPremium || context.ayuLocalEmojiEnabled(in: chatPeerId)
                         },
                         sendPaidMessageStars
                     )
@@ -2967,6 +2988,16 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
 
                         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
                         let isLocked = file.isPremiumSticker && !hasPremium
+                        let isLocalRecent = groupId == AnyHashable(EmojiPagerContentComponent.ayuLocalRecentStickerGroupId)
+                        let stickerReference: FileMediaReference
+                        if isLocalRecent {
+                            guard let packReference = file.ayuLocalRecentStickerPack else {
+                                return nil
+                            }
+                            stickerReference = .stickerPack(stickerPack: packReference, media: file)
+                        } else {
+                            stickerReference = .standalone(media: file)
+                        }
 
                         if let interaction = strongSelf.interaction {
                             let sendSticker: (FileMediaReference, Bool, Bool, String?, Bool, UIView?, CGRect?, CALayer?) -> Void = { fileReference, silentPosting, schedule, query, clearInput, sourceView, sourceRect, sourceLayer in
@@ -2980,9 +3011,9 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                                     }, action: { _, f in
                                         if let strongSelf = self, let peekController = strongSelf.peekController {
                                             if let animationNode = (peekController.contentNode as? StickerPreviewPeekContentNode)?.animationNode {
-                                                sendSticker(.standalone(media: file), true, false, nil, false, animationNode.view, animationNode.bounds, nil)
+                                                sendSticker(stickerReference, true, false, nil, false, animationNode.view, animationNode.bounds, nil)
                                             } else if let imageNode = (peekController.contentNode as? StickerPreviewPeekContentNode)?.imageNode {
-                                                sendSticker(.standalone(media: file), true, false, nil, false, imageNode.view, imageNode.bounds, nil)
+                                                sendSticker(stickerReference, true, false, nil, false, imageNode.view, imageNode.bounds, nil)
                                             }
                                         }
                                         f(.default)
@@ -2995,9 +3026,9 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                                     }, action: { _, f in
                                         if let strongSelf = self, let peekController = strongSelf.peekController {
                                             if let animationNode = (peekController.contentNode as? StickerPreviewPeekContentNode)?.animationNode {
-                                                let _ = sendSticker(.standalone(media: file), false, true, nil, false, animationNode.view, animationNode.bounds, nil)
+                                                let _ = sendSticker(stickerReference, false, true, nil, false, animationNode.view, animationNode.bounds, nil)
                                             } else if let imageNode = (peekController.contentNode as? StickerPreviewPeekContentNode)?.imageNode {
-                                                let _ = sendSticker(.standalone(media: file), false, true, nil, false, imageNode.view, imageNode.bounds, nil)
+                                                let _ = sendSticker(stickerReference, false, true, nil, false, imageNode.view, imageNode.bounds, nil)
                                             }
                                         }
                                         f(.default)
@@ -3097,7 +3128,7 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                                 }
                             }
 
-                            if groupId == AnyHashable("recent") {
+                            if groupId == AnyHashable("recent") || isLocalRecent {
                                 menuItems.append(
                                     .action(ContextMenuActionItem(text: presentationData.strings.Stickers_RemoveFromRecent, textColor: .destructive, icon: { theme in
                                         return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Delete"), color: theme.actionSheet.destructiveActionTextColor)
@@ -3111,7 +3142,11 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                                         let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
                                         interaction.presentGlobalOverlayController(UndoOverlayController(presentationData: presentationData, content: .sticker(context: context, file: file, loop: true, title: nil, text: presentationData.strings.Conversation_StickerRemovedFromRecent, undoText: nil, customAction: nil), elevatedLayout: false, action: { _ in return false }), nil)
 
-                                        strongSelf.context.engine.stickers.removeRecentlyUsedSticker(fileReference: .recentSticker(media: file))
+                                        if isLocalRecent {
+                                            strongSelf.context.engine.stickers.removeAyuLocalRecentSticker(fileId: file.fileId)
+                                        } else {
+                                            strongSelf.context.engine.stickers.removeRecentlyUsedSticker(fileReference: .recentSticker(media: file))
+                                        }
                                     }))
                                 )
                             }

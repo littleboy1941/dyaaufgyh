@@ -266,6 +266,7 @@ public final class TextSelectionNode: ASDisplayNode {
     public var presentMenu: ((UIView, CGPoint, [ContextMenuAction]) -> Void)?
     /// Set by an editable host: the menu then offers Delete, which ends the selection and passes its range here.
     public var performDelete: ((NSRange) -> Void)?
+    public var additionalActions: ((NSAttributedString) -> [(title: String, action: () -> Void)])?
     private let present: (ViewController, Any?) -> Void
     private let rootView: () -> UIView?
     private let performAction: (NSAttributedString, TextSelectionAction) -> Void
@@ -870,6 +871,14 @@ public final class TextSelectionNode: ASDisplayNode {
                 self?.cancelSelection()
                 performDelete(adjustedRange)
             }))
+        }
+        if let additionalActions = self.additionalActions {
+            for item in additionalActions(string) {
+                actions.append(ContextMenuAction(content: .text(title: item.title, accessibilityLabel: item.title), action: { [weak self] in
+                    self?.cancelSelection()
+                    item.action()
+                }))
+            }
         }
         
         let realFullRange = NSRange(location: 0, length: attributedString.length)

@@ -15,6 +15,106 @@ import Pasteboard
 import AdsInfoScreen
 import AdsReportScreen
 import NewsFeedComponents
+import NewsFeedSupport
+
+private final class NewsCategoryEditor: UITableViewController {
+    private let nameField = UITextField()
+    private let original: String?
+    private let categories: [String: [Int64]]
+    private let channels: [NewsAddedFeedBinding.Channel]
+    private var selected: Set<Int64>
+    private let strings: PresentationStrings
+    private let text: NewsAddedChannelFilterStrings
+    private let commit: (NewsLocalCategoryEdit) -> Void
+
+    init(name: String?, categories: [String: [Int64]], channels: [NewsAddedFeedBinding.Channel], strings: PresentationStrings, commit: @escaping (NewsLocalCategoryEdit) -> Void) {
+        self.strings = strings
+        self.text = NewsAddedChannelFilterStrings(strings)
+        self.original = name
+        self.categories = categories
+        self.channels = channels
+        self.selected = Set(name.flatMap { categories[$0] } ?? [])
+        self.commit = commit
+        super.init(style: .grouped)
+        self.title = name ?? self.text.newCategory
+        self.nameField.text = name
+        self.nameField.placeholder = self.text.categoryName
+        self.nameField.clearButtonMode = .whileEditing
+        self.nameField.addTarget(self, action: #selector(self.refresh), for: .editingChanged)
+        self.navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(self.cancel))
+        self.navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .save, target: self, action: #selector(self.save))
+        self.refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var edit: NewsLocalCategoryEdit? {
+        return NewsLocalCategoryEdit(categories: self.categories, original: self.original, title: self.nameField.text ?? "", ids: self.selected.sorted())
+    }
+
+    @objc private func refresh() {
+        self.navigationItem.rightBarButtonItem?.isEnabled = self.edit != nil
+    }
+
+    @objc private func cancel() { self.dismiss(animated: true) }
+
+    @objc private func save() {
+        guard let edit = self.edit else { return }
+        self.commit(edit)
+        self.dismiss(animated: true)
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int { self.original == nil ? 2 : 3 }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        return section == 1 ? self.channels.count : 1
+    }
+
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        return section == 1 ? self.text.categoryChannels : nil
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        if indexPath.section == 0 {
+            self.nameField.frame = cell.contentView.bounds.insetBy(dx: 16, dy: 0)
+            self.nameField.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            cell.contentView.addSubview(self.nameField)
+            cell.selectionStyle = .none
+        } else if indexPath.section == 1 {
+            let channel = self.channels[indexPath.row]
+            cell.textLabel?.text = channel.title
+            cell.accessoryType = self.selected.contains(channel.id.toInt64()) ? .checkmark : .none
+        } else {
+            cell.textLabel?.text = self.text.deleteCategory
+            cell.textLabel?.textColor = .systemRed
+        }
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        if indexPath.section == 1 {
+            let id = self.channels[indexPath.row].id.toInt64()
+            if self.selected.contains(id) {
+                self.selected.remove(id)
+            } else if self.selected.count < NewsLocalCategoryEdit.channelLimit {
+                self.selected.insert(id)
+            }
+            tableView.cellForRow(at: indexPath)?.accessoryType = self.selected.contains(id) ? .checkmark : .none
+            self.refresh()
+        } else if indexPath.section == 2 {
+            guard let deletion = NewsLocalCategoryEdit(categories: self.categories, original: self.original, title: nil, ids: []) else { return }
+            let alert = UIAlertController(title: self.text.deleteCategory + "?", message: self.text.deletePrompt, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: self.strings.Common_Cancel, style: .cancel))
+            alert.addAction(UIAlertAction(title: self.strings.Common_Delete, style: .destructive, handler: { [weak self] _ in
+                self?.commit(deletion)
+                self?.dismiss(animated: true)
+            }))
+            self.present(alert, animated: true)
+        }
+    }
+}
 
 /// The News tab: For you and Added feeds under the chat list's header and search.
 public final class NewsScreen: ViewController {
@@ -108,6 +208,9 @@ public final class NewsScreen: ViewController {
         }
         self.newsNode.requestDeactivateSearch = { [weak self] in
             self?.deactivateSearch(animated: true)
+        }
+        self.newsNode.requestAddedChannelPicker = { [weak self] in
+            self?.presentAddedChannelPicker()
         }
         self.newsNode.openPostMenu = { [weak self] row, gesture, menu in
             self?.openPostMenu(row: row, gesture: gesture, menu: menu)
@@ -432,7 +535,129 @@ public final class NewsScreen: ViewController {
         }), in: .window(.root))
     }
 
-    /// The "…" menu's items: Reload, Mark all as read, and the Compact / Expanded choice.
+    private func editAddedCategory(name: String?, categories: [String: [Int64]], channels: [NewsAddedFeedBinding.Channel]) {
+        // Channels absent from this page must remain editable. Resolve names from the local peer view only.
+        let loaded = Set(channels.map { $0.id.toInt64() })
+        let extra = Set(name.flatMap { categories[$0] } ?? []).subtracting(loaded).sorted().map { EnginePeer.Id($0) }
+        if extra.isEmpty {
+            self.showCategoryEditor(name: name, categories: categories, channels: channels)
+            return
+        }
+        let _ = (self.context.engine.data.get(EngineDataMap(extra.map(TelegramEngine.EngineData.Item.Peer.Peer.init)))
+        |> deliverOnMainQueue).startStandalone(next: { [weak self] peers in
+            guard let self else { return }
+            var choices = channels
+            let text = NewsAddedChannelFilterStrings(self.presentationData.strings)
+            for (index, id) in extra.enumerated() {
+                let title: String
+                if let peer = peers[id] ?? nil, case let .channel(channel) = peer, case .broadcast = channel.info {
+                    title = channel.title
+                } else {
+                    title = "\(text.unavailableChannel) \(index + 1)"
+                }
+                choices.append(.init(id: id, title: title))
+            }
+            self.showCategoryEditor(name: name, categories: categories, channels: choices)
+        })
+    }
+
+    private func showCategoryEditor(name: String?, categories: [String: [Int64]], channels: [NewsAddedFeedBinding.Channel]) {
+        guard self.newsNode.canChangeAddedChannelFilter else { return }
+        let editor = NewsCategoryEditor(name: name, categories: categories, channels: channels, strings: self.presentationData.strings) { [weak self] edit in
+            guard let self else { return }
+            let _ = (self.context.engine.ayuUpdateSettings { previous in
+                guard let groups = edit.applying(to: previous.newsCategories ?? [:]) else { return previous }
+                var settings = previous
+                settings.newsCategories = groups.isEmpty ? nil : groups
+                return settings
+            }
+            |> deliverOnMainQueue).startStandalone(completed: { [weak self] in
+                guard let self else { return }
+                let _ = (self.context.engine.data.get(TelegramEngine.EngineData.Item.Configuration.Ayu())
+                |> deliverOnMainQueue).startStandalone(next: { [weak self] settings in
+                    guard let self else { return }
+                    let groups = settings.newsCategories ?? [:]
+                    if let title = edit.title, let first = edit.ids.first, groups[title] == edit.ids {
+                        self.newsNode.setAddedChannelFilter(.init(id: EnginePeer.Id(first), title: title, categoryIds: Set(edit.ids)))
+                    } else if edit.title == nil, let name, groups[name] == nil {
+                        self.newsNode.setAddedChannelFilter(nil)
+                    } else {
+                        let text = NewsAddedChannelFilterStrings(self.presentationData.strings)
+                        self.presentToast(.info(title: nil, text: text.categoryConflict, timeout: nil, customUndoText: nil))
+                    }
+                })
+            })
+        }
+        self.context.sharedContext.mainWindow?.presentNative(UINavigationController(rootViewController: editor))
+    }
+
+    private func presentAddedChannelPicker() {
+        let _ = (self.context.engine.data.get(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> deliverOnMainQueue).startStandalone(next: { [weak self] settings in
+            self?.showAddedChannelPicker(categories: settings.newsCategories ?? [:])
+        })
+    }
+
+    private func showAddedChannelPicker(categories: [String: [Int64]]) {
+        guard self.newsNode.canChangeAddedChannelFilter else {
+            return
+        }
+        let strings = self.presentationData.strings
+        let text = NewsAddedChannelFilterStrings(strings)
+        let selected = self.newsNode.addedChannelFilter
+        let channels = self.newsNode.addedChannels
+        let sheet = ActionSheetController(presentationData: self.presentationData)
+        var selection: (() -> Void)?
+        sheet.dismissed = { cancelled in
+            if !cancelled, let selection {
+                // The action sheet calls dismissed before releasing its presenting controller.
+                DispatchQueue.main.async { selection() }
+            }
+        }
+        var choices: [ActionSheetItem] = [ActionSheetTextItem(title: text.title, parseMarkdown: false)]
+        if channels.isEmpty {
+            choices.append(ActionSheetTextItem(title: text.noChannels, parseMarkdown: false))
+        }
+        var options: [(channel: NewsAddedFeedBinding.Channel?, title: String)] = [(nil, text.allChannels)]
+        for title in categories.keys.sorted(by: { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }) {
+            guard let ids = categories[title], let first = ids.first else { continue }
+            options.append((NewsAddedFeedBinding.Channel(id: EnginePeer.Id(first), title: title, categoryIds: Set(ids)), "▸ " + title))
+        }
+        if !channels.isEmpty || !categories.isEmpty {
+            let editing = selected?.categoryIds != nil ? selected?.title : nil
+            var targets: [String?] = [nil]
+            if let editing { targets.append(editing) }
+            for name in targets {
+                if name == nil && (channels.isEmpty || categories.count >= NewsLocalCategoryEdit.categoryLimit) { continue }
+                choices.append(ActionSheetButtonItem(title: name == nil ? text.createCategory : text.editCategory, color: .accent, action: { [weak self, weak sheet] in
+                    selection = { [weak self] in
+                        self?.editAddedCategory(name: name, categories: categories, channels: channels)
+                    }
+                    sheet?.dismissAnimated()
+                }))
+            }
+        }
+        options.append(contentsOf: channels.map { (Optional($0), $0.title) })
+        for option in options {
+            let title = option.channel == selected ? text.selected(option.title) : option.title
+            choices.append(ActionSheetButtonItem(title: title, color: .accent, action: { [weak self, weak sheet] in
+                selection = { [weak self] in
+                    self?.newsNode.setAddedChannelFilter(option.channel)
+                }
+                sheet?.dismissAnimated()
+            }))
+        }
+        sheet.setItemGroups([
+            ActionSheetItemGroup(items: choices, leadingVisibleNodeCount: 6.5),
+            ActionSheetItemGroup(items: [ActionSheetButtonItem(title: strings.Common_Cancel, color: .accent, action: { [weak sheet] in
+                selection = nil
+                sheet?.dismissAnimated()
+            })])
+        ])
+        self.present(sheet, in: .window(.root))
+    }
+
+    /// The News tab's long-press menu.
     private func moreMenuItems() -> [ContextMenuItem] {
         let strings = self.presentationData.strings
         let displayMode = self.newsNode.displayMode
@@ -451,9 +676,18 @@ public final class NewsScreen: ViewController {
             }, action: { [weak self] _, f in
                 f(.default)
                 self?.newsNode.markAllAsRead()
-            })),
-            .separator
+            }))
         ]
+        if self.newsNode.canChangeAddedChannelFilter {
+            items.append(.action(ContextMenuActionItem(text: NewsAddedChannelFilterStrings(strings).title, icon: { theme in
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Channels"), color: theme.contextMenu.primaryColor)
+            }, action: { [weak self] controller, _ in
+                controller?.dismiss(completion: {
+                    self?.presentAddedChannelPicker()
+                })
+            })))
+        }
+        items.append(.separator)
         // Compact or expanded posts: the size icon on the left (`iconPosition: .left`), the current one checked on the
         // right, where the item draws its `additionalLeftIcon` despite the name (the rich-text editor's list items).
         for (mode, title, iconName) in [(NewsFeedDisplayMode.compact, strings.News_Display_Compact, "Chat/Context Menu/MediaSizeCollapse"), (NewsFeedDisplayMode.expanded, strings.News_Display_Expanded, "Chat/Context Menu/MediaSizeExpand")] {

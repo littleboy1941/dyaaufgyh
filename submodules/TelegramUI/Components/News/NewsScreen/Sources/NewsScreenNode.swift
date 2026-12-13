@@ -95,6 +95,8 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
     private let forYou: NewsForYouFeedBinding
     private let added: NewsAddedFeedBinding
     private var addedRows = NewsAddedFeedBinding.Rows(items: [], positions: [:], firstUnreadItemIndex: nil)
+    private var addedUnfilteredAnchor: (position: EngineFeedPosition, offset: CGFloat)?
+    private var isChangingAddedChannelFilter = false
     /// The pull-to-refresh drop (spec): its model, ticked while anything moves.
     private let refreshController = NewsRefreshController()
     private var forYouHasPosts = false
@@ -177,6 +179,7 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
 
     var requestActivateSearch: (() -> Void)?
     var requestDeactivateSearch: (() -> Void)?
+    var requestAddedChannelPicker: (() -> Void)?
     /// A post row's context menu, lifting the row's content out of the list.
     var openPostMenu: ((NewsFeedPostComponent.View, ContextGesture, NewsPostMenu) -> Void)?
     var openAdMenu: ((NewsFeedAdActions.MenuSource, NewsAdMenu) -> Void)?
@@ -235,6 +238,9 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
         }
         self.headerView.markAllAsRead = { [weak self] in
             self?.markAllAsRead()
+        }
+        self.headerView.openAddedChannelPicker = { [weak self] in
+            self?.requestAddedChannelPicker?()
         }
         self.headerView.selectSegment = { [weak self] index in
             self?.selectSegment(index)
@@ -919,10 +925,47 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
     /// Added's way to its top is the New posts pill's: a scroll when the newest post is loaded, otherwise a jump to
     /// the newest page.
     private func goToTopOfAdded() {
-        if self.added.jump != nil || self.added.beginJump() {
+        if self.added.channelFilter == nil && (self.added.jump != nil || self.added.beginJump()) {
             return
         }
         self.addedList.scrollToTop()
+    }
+
+    var canChangeAddedChannelFilter: Bool {
+        return self.selectedSegment == 1 && self.tappedSegment == nil && !self.isSearchActive && self.refreshController.isIdle && self.added.jump == nil
+    }
+
+    var addedChannelFilter: NewsAddedFeedBinding.Channel? {
+        return self.added.channelFilter
+    }
+
+    var addedChannels: [NewsAddedFeedBinding.Channel] {
+        return self.added.availableChannels
+    }
+
+    func setAddedChannelFilter(_ channel: NewsAddedFeedBinding.Channel?) {
+        guard self.canChangeAddedChannelFilter, self.added.channelFilter != channel else {
+            return
+        }
+        if self.added.channelFilter == nil && self.addedUnfilteredAnchor == nil {
+            let viewportTop = self.addedList.viewport.minY
+            for row in self.addedList.visibleRowFrames(settled: true) where row.frame.maxY > viewportTop {
+                if let position = self.addedRows.positions[row.index] {
+                    self.addedUnfilteredAnchor = (position, row.frame.minY - self.listInsets.top)
+                    break
+                }
+            }
+        }
+        self.isChangingAddedChannelFilter = true
+        self.added.channelFilter = channel
+        self.updateReadMetricsState()
+        self.updateAddedList(transition: .immediate, animatesInsertions: false, channelFilterChanged: true)
+        self.isChangingAddedChannelFilter = false
+        self.updateReadMetricsState()
+        if channel == nil {
+            // The unfiltered list may still rest at an edge whose entry callback was suppressed.
+            self.recheckAddedEdges()
+        }
     }
 
     func markAllAsRead() {
@@ -1093,7 +1136,7 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
             self.reportAdViews()
         }
         self.forYouList.readMetrics?.setState(isActive: isActive, isShown: !self.isSearchActive && self.selectedSegment == 0)
-        self.addedList.readMetrics?.setState(isActive: isActive, isShown: !self.isSearchActive && self.selectedSegment == 1)
+        self.addedList.readMetrics?.setState(isActive: isActive, isShown: !self.isSearchActive && self.selectedSegment == 1 && self.added.channelFilter == nil && !self.isChangingAddedChannelFilter)
         self.searchContentNode?.setReadMetricsActive(isActive && self.isSearchActive)
     }
 
@@ -1397,6 +1440,9 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
             list = self.forYouList
             shownAds = self.forYou.shownAds
         case 1:
+            guard self.added.channelFilter == nil, !self.isChangingAddedChannelFilter else {
+                return
+            }
             list = self.addedList
             shownAds = self.added.shownAds
         default:
@@ -1546,11 +1592,14 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
         list.reduceMotion = self.presentationData.reduceMotion
         list.accentColor = self.presentationData.theme.list.itemAccentColor
         list.onEdgeReached = { [weak self] edge in
+            guard let self, self.added.channelFilter == nil, !self.isChangingAddedChannelFilter else {
+                return
+            }
             switch edge {
             case .top:
-                self?.added.feed.loadNewer()
+                self.added.feed.loadNewer()
             case .bottom:
-                self?.added.feed.loadOlder()
+                self.added.feed.loadOlder()
             }
         }
         self.bindScrolling(of: list)
@@ -1570,8 +1619,13 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
             self.updatePill(transition: .immediate, settled: true)
         }
         list.onWillBeginDragging = { [weak self] in
-            self?.addedUserScrolledSinceReposition = true
-            self?.feedEvents.end()
+            guard let self else {
+                return
+            }
+            if self.added.channelFilter == nil {
+                self.addedUserScrolledSinceReposition = true
+            }
+            self.feedEvents.end()
         }
         list.readMetrics = self.makeReadMetrics(list: list)
         self.updateReadMetricsState()
@@ -1625,7 +1679,7 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
         self.readyValue.set(true)
     }
 
-    private func updateAddedList(transition: CoreListTransition, anchorMode: CoreListAnchorMode = .preserveVisibleContent, animatesInsertions: Bool = true) {
+    private func updateAddedList(transition: CoreListTransition, anchorMode: CoreListAnchorMode = .preserveVisibleContent, animatesInsertions: Bool = true, channelFilterChanged: Bool = false) {
         guard let (layout, _) = self.validLayout else {
             return
         }
@@ -1633,7 +1687,9 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
             self.replaceAddedListForJump()
         }
         let environment = self.itemEnvironment(list: self.addedList)
-        self.addedRows = self.added.rows(environment: environment)
+        self.addedRows = self.added.rows(environment: environment, clearChannelFilter: { [weak self] in
+            self?.setAddedChannelFilter(nil)
+        })
         self.addedHasPosts = !self.addedRows.isLoading && self.addedRows.hasPostRows
         var listTransition = transition
         var scrollTo: CoreListScrollTarget?
@@ -1661,6 +1717,17 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
                 } else {
                     scrollTo = CoreListScrollTarget(index: 0, pointOffset: 0.0)
                 }
+            }
+        }
+        if channelFilterChanged && self.added.channelFilter != nil && !self.addedRows.items.isEmpty {
+            scrollTo = CoreListScrollTarget(index: 0, pointOffset: 0.0)
+        } else if self.added.channelFilter == nil, self.added.canRestoreScrollPosition, let anchor = self.addedUnfilteredAnchor {
+            self.addedUnfilteredAnchor = nil
+            let positions = self.addedRows.positions
+            let target = positions.lazy.filter({ $0.value <= anchor.position }).min(by: { $0.key < $1.key })
+                ?? positions.max(by: { $0.key < $1.key })
+            if let row = target {
+                scrollTo = CoreListScrollTarget(index: row.key, pointOffset: anchor.offset)
             }
         }
         if scrollTo != nil {
@@ -1761,11 +1828,15 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
     private func recheckAddedEdgesIfGrown(count: Int) {
         let grew = count > self.previousAddedCount
         self.previousAddedCount = count
-        guard grew else {
+        guard grew, self.added.channelFilter == nil, !self.isChangingAddedChannelFilter else {
             return
         }
+        self.recheckAddedEdges()
+    }
+
+    private func recheckAddedEdges() {
         DispatchQueue.main.async { [weak self] in
-            guard let self else {
+            guard let self, self.added.channelFilter == nil, !self.isChangingAddedChannelFilter else {
                 return
             }
             if self.addedList.coreList.reachedLoadedEdges.contains(.bottom) {
@@ -1779,7 +1850,7 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
 
     private func trackAddedReading(settled: Bool = false) {
         // Debug Settings' Skip Read History, as chats and stories follow it.
-        guard self.isScreenVisible, self.selectedSegment == 1, !self.isSearchActive, !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory else {
+        guard self.isScreenVisible, self.selectedSegment == 1, !self.isSearchActive, self.added.channelFilter == nil, !self.isChangingAddedChannelFilter, !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory else {
             return
         }
         let positions = self.addedRows.positions
@@ -1802,7 +1873,7 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
         var title: String?
         // The pill lives on the Added page, so it shows only where that page does, and slides with it. A jump in
         // progress is its action already under way.
-        if !self.isSearchActive, self.added.jump == nil, let state = self.added.state {
+        if !self.isSearchActive, self.added.channelFilter == nil, self.added.jump == nil, let state = self.added.state {
             if state.hasNewer {
                 title = "↑ " + self.presentationData.strings.News_NewPostsPill
             } else if let readMax = state.readMaxPosition {
@@ -2195,7 +2266,7 @@ final class NewsScreenNode: ASDisplayNode, ASGestureRecognizerDelegate {
         }
         let list = page == 0 ? self.forYouList : self.addedList
         let hasPosts = page == 0 ? self.forYouHasPosts : self.addedHasPosts
-        let canPull = page == self.selectedSegment && hasPosts && !self.isSearchActive && self.tappedSegment == nil
+        let canPull = page == self.selectedSegment && hasPosts && !self.isSearchActive && self.tappedSegment == nil && (page == 0 || self.added.channelFilter == nil)
         var firstPostTop: CGFloat?
         if let frame = list.firstRowFrame, frame.maxY > self.headerView.currentBottom, frame.minY < layout.size.height {
             firstPostTop = frame.minY

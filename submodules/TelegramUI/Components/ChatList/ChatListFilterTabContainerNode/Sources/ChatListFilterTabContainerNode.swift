@@ -443,22 +443,39 @@ public enum ChatListFilterTabEntryId: Hashable {
 public struct ChatListFilterTabEntryUnreadCount: Equatable {
     public let value: Int
     public let hasUnmuted: Bool
+    private let hidesBadge: Bool
+
+    public var badgeValue: Int {
+        return self.hidesBadge ? 0 : self.value
+    }
     
-    public init(value: Int, hasUnmuted: Bool) {
+    public init(value: Int, hasUnmuted: Bool, hidesBadge: Bool = false) {
         self.value = value
         self.hasUnmuted = hasUnmuted
+        self.hidesBadge = hidesBadge
     }
 }
 
 public enum ChatListFilterTabEntry: Equatable {
+    // Search and VoiceOver use the full local title even when the tab shows just the icon.
+    public struct Appearance: Equatable {
+        public let title: ChatFolderTitle
+        public let color: PeerNameColor?
+
+        public init(title: ChatFolderTitle, color: PeerNameColor?) {
+            self.title = title
+            self.color = color
+        }
+    }
+
     case all(unreadCount: Int)
-    case filter(id: Int32, text: ChatFolderTitle, unread: ChatListFilterTabEntryUnreadCount)
+    case filter(id: Int32, text: ChatFolderTitle, unread: ChatListFilterTabEntryUnreadCount, appearance: Appearance? = nil)
     
     public var id: ChatListFilterTabEntryId {
         switch self {
         case .all:
             return .all
-        case let .filter(id, _, _):
+        case let .filter(id, _, _, _):
             return .filter(id)
         }
     }
@@ -467,7 +484,7 @@ public enum ChatListFilterTabEntry: Equatable {
         switch self {
         case .all:
             return ChatFolderTitle(text: strings.ChatList_Tabs_AllChats, entities: [], enableAnimations: true)
-        case let .filter(_, text, _):
+        case let .filter(_, text, _, _):
             return text
         }
     }
@@ -476,7 +493,7 @@ public enum ChatListFilterTabEntry: Equatable {
         switch self {
         case .all:
             return ChatFolderTitle(text: strings.ChatList_Tabs_All, entities: [], enableAnimations: true)
-        case let .filter(_, text, _):
+        case let .filter(_, text, _, _):
             return text
         }
     }
@@ -788,7 +805,7 @@ public final class ChatListFilterTabContainerNode: ASDisplayNode {
                     strongSelf.scrollNode.view.panGestureRecognizer.isEnabled = true
                     strongSelf.scrollNode.view.setContentOffset(strongSelf.scrollNode.view.contentOffset, animated: false)
                     switch filter {
-                    case let .filter(id, _, _):
+                    case let .filter(id, _, _, _):
                         strongSelf.contextGesture?(id, sourceNode, gesture, isDisabled)
                     default:
                         strongSelf.contextGesture?(nil, sourceNode, gesture, isDisabled)
@@ -805,8 +822,8 @@ public final class ChatListFilterTabContainerNode: ASDisplayNode {
                 unreadCount = count
                 unreadHasUnmuted = true
                 isNoFilter = true
-            case let .filter(_, _, unread):
-                unreadCount = unread.value
+            case let .filter(_, _, unread, _):
+                unreadCount = unread.badgeValue
                 unreadHasUnmuted = unread.hasUnmuted
                 
                 if let filtersLimit = filtersLimit {

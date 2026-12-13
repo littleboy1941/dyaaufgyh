@@ -3325,7 +3325,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                     |> deliverOnMainQueue
                     |> mapToSignal { account -> Signal<Void, NoError> in
                         if let messageId = messageIdFromNotification(peerId: peerId, notification: response.notification) {
-                            let _ = TelegramEngine(account: account).messages.applyMaxReadMessageIdInteractively(messageId: messageId).start()
+                            let _ = TelegramEngine(account: account).messages.applyMaxReadMessageIdAutomatically(messageId: messageId).startStandalone()
                         }
                         var replyToMessageId: MessageId?
                         if let threadId {

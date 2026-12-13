@@ -53,21 +53,9 @@ public final class StoryContentContextImpl: StoryContentContext {
             
             context.engine.account.viewTracker.refreshCanSendMessagesForPeerIds(peerIds: [peerId])
             
-            let preferHighQualityStories: Signal<Bool, NoError> = combineLatest(
-                context.sharedContext.automaticMediaDownloadSettings
-                |> map { settings in
-                    return settings.highQualityStories
-                }
-                |> distinctUntilChanged,
-                context.engine.data.subscribe(
-                    TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
-                )
+            let preferHighQualityStories = context.engine.ayuPreferHighQualityStories(
+                enabled: context.sharedContext.automaticMediaDownloadSettings |> map { $0.highQualityStories }
             )
-            |> map { setting, peer -> Bool in
-                let isPremium = peer?.isPremium ?? false
-                return setting && isPremium
-            }
-            |> distinctUntilChanged
             
             var inputKeys: [PostboxViewKey] = [
                 PostboxViewKey.basicPeer(peerId),
@@ -1179,21 +1167,9 @@ public final class SingleStoryContentContextImpl: StoryContentContext {
         
         context.engine.account.viewTracker.refreshCanSendMessagesForPeerIds(peerIds: [storyId.peerId])
         
-        let preferHighQualityStories: Signal<Bool, NoError> = combineLatest(
-            context.sharedContext.automaticMediaDownloadSettings
-            |> map { settings in
-                return settings.highQualityStories
-            }
-            |> distinctUntilChanged,
-            context.engine.data.subscribe(
-                TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
-            )
+        let preferHighQualityStories = context.engine.ayuPreferHighQualityStories(
+            enabled: context.sharedContext.automaticMediaDownloadSettings |> map { $0.highQualityStories }
         )
-        |> map { setting, peer -> Bool in
-            let isPremium = peer?.isPremium ?? false
-            return setting && isPremium
-        }
-        |> distinctUntilChanged
         
         self.storyDisposable = (combineLatest(queue: .mainQueue(),
             context.engine.data.subscribe(
@@ -1506,21 +1482,9 @@ public final class PeerStoryListContentContextImpl: StoryContentContext {
         self.context = context
         self.listContext = listContext
         
-        let preferHighQualityStories: Signal<Bool, NoError> = combineLatest(
-            context.sharedContext.automaticMediaDownloadSettings
-            |> map { settings in
-                return settings.highQualityStories
-            }
-            |> distinctUntilChanged,
-            context.engine.data.subscribe(
-                TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
-            )
+        let preferHighQualityStories = context.engine.ayuPreferHighQualityStories(
+            enabled: context.sharedContext.automaticMediaDownloadSettings |> map { $0.highQualityStories }
         )
-        |> map { setting, peer -> Bool in
-            let isPremium = peer?.isPremium ?? false
-            return setting && isPremium
-        }
-        |> distinctUntilChanged
         
         self.storyDisposable = (combineLatest(queue: .mainQueue(),
             listContext.state,
@@ -2001,21 +1965,9 @@ public func preloadStoryMedia(context: AccountContext, info: StoryPreloadInfo) -
 }
 
 public func waitUntilStoryMediaPreloaded(context: AccountContext, peerId: EnginePeer.Id, storyItem: EngineStoryItem) -> Signal<Never, NoError> {
-    let preferHighQualityStories: Signal<Bool, NoError> = combineLatest(
-        context.sharedContext.automaticMediaDownloadSettings
-        |> map { settings in
-            return settings.highQualityStories
-        }
-        |> distinctUntilChanged,
-        context.engine.data.subscribe(
-            TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
-        )
+    let preferHighQualityStories = context.engine.ayuPreferHighQualityStories(
+        enabled: context.sharedContext.automaticMediaDownloadSettings |> map { $0.highQualityStories }
     )
-    |> map { setting, peer -> Bool in
-        let isPremium = peer?.isPremium ?? false
-        return setting && isPremium
-    }
-    |> distinctUntilChanged
     
     return combineLatest(
         context.engine.data.get(
@@ -2366,21 +2318,9 @@ public final class RepostStoriesContentContextImpl: StoryContentContext {
             
             context.engine.account.viewTracker.refreshCanSendMessagesForPeerIds(peerIds: [peerId])
             
-            let preferHighQualityStories: Signal<Bool, NoError> = combineLatest(
-                context.sharedContext.automaticMediaDownloadSettings
-                |> map { settings in
-                    return settings.highQualityStories
-                }
-                |> distinctUntilChanged,
-                context.engine.data.subscribe(
-                    TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
-                )
+            let preferHighQualityStories = context.engine.ayuPreferHighQualityStories(
+                enabled: context.sharedContext.automaticMediaDownloadSettings |> map { $0.highQualityStories }
             )
-            |> map { setting, peer -> Bool in
-                let isPremium = peer?.isPremium ?? false
-                return setting && isPremium
-            }
-            |> distinctUntilChanged
             
             let originalStoryId = StoryId(peerId: originalPeerId, id: originalStory.id)
             

@@ -39,12 +39,15 @@ func openChatMessageImpl(_ params: OpenChatMessageParams) -> Bool {
     }
     
     if let story {
-        let navigationController = params.navigationController
+        guard let navigationController = params.navigationController, let parentController = navigationController.topViewController as? ViewController else {
+            return true
+        }
         let context = params.context
-        let storyContent = SingleStoryContentContextImpl(context: params.context, storyId: story.storyId, readGlobally: true)
-        let _ = (storyContent.state
-        |> take(1)
-        |> deliverOnMainQueue).startStandalone(next: { [weak navigationController] _ in
+        let _ = (StoryContainerScreen.ayuSingleStoryContent(context: context, storyId: story.storyId, confirmFrom: parentController)
+        |> deliverOnMainQueue).startStandalone(next: { [weak navigationController, weak parentController] storyContent in
+            guard let navigationController, let parentController, navigationController.topViewController === parentController else {
+                return
+            }
             var transitionIn: StoryContainerScreen.TransitionIn? = nil
             
             var selectedTransitionNode: (ASDisplayNode, CGRect, () -> (UIView?, UIView?))?
@@ -125,7 +128,7 @@ func openChatMessageImpl(_ params: OpenChatMessageParams) -> Bool {
                     return transitionOut
                 }
             )
-            navigationController?.pushViewController(storyContainerScreen)
+            navigationController.pushViewController(storyContainerScreen)
         })
         return true
     }

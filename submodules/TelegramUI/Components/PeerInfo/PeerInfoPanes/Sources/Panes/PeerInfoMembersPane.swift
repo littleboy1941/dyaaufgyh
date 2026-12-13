@@ -39,11 +39,13 @@ public enum PeerMembersListAction {
 private enum PeerMembersListEntryStableId: Hashable {
     case addMember
     case peer(EnginePeer.Id)
+    case loadMore
 }
 
 private enum PeerMembersListEntry: Comparable, Identifiable {
     case addMember(PresentationTheme, String)
     case member(theme: PresentationTheme, index: Int, member: PeerInfoMember)
+    case loadMore(PresentationTheme, isLoading: Bool)
         
     var stableId: PeerMembersListEntryStableId {
         switch self {
@@ -51,6 +53,8 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                 return .addMember
             case let .member(_, _, member):
                 return .peer(member.id)
+            case .loadMore:
+                return .loadMore
         }
     }
     
@@ -68,6 +72,11 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                 } else {
                     return false
                 }
+            case let .loadMore(lhsTheme, lhsLoading):
+                if case let .loadMore(rhsTheme, rhsLoading) = rhs {
+                    return lhsTheme === rhsTheme && lhsLoading == rhsLoading
+                }
+                return false
         }
     }
     
@@ -77,7 +86,7 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                 switch rhs {
                     case .addMember:
                         return false
-                    case .member:
+                    case .member, .loadMore:
                         return true
                 }
             case let .member(_, lhsIndex, _):
@@ -86,18 +95,36 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
                         return false
                     case let .member(_, rhsIndex, _):
                         return lhsIndex < rhsIndex
+                    case .loadMore:
+                        return true
                 }
+            case .loadMore:
+                return false
         }
     }
     
     /// `tintsText` (v2): the rows' colours animate as layer properties on a theme change (the look switch); `baseTheme`: the
     /// theme every look derives from, for what they draw once (avatars, the icon).
-    func item(context: AccountContext, presentationData: PresentationData, tintsText: Bool, baseTheme: PresentationTheme?, enclosingPeer: EnginePeer, addMemberAction: @escaping () -> Void, action: @escaping (PeerInfoMember, PeerMembersListAction) -> Void, contextAction: ((PeerInfoMember, ASDisplayNode, ContextGesture?) -> Void)?) -> ListViewItem {
+    func item(context: AccountContext, presentationData: PresentationData, tintsText: Bool, baseTheme: PresentationTheme?, enclosingPeer: EnginePeer, addMemberAction: @escaping () -> Void, loadMoreAction: @escaping () -> Void, action: @escaping (PeerInfoMember, PeerMembersListAction) -> Void, contextAction: ((PeerInfoMember, ASDisplayNode, ContextGesture?) -> Void)?) -> ListViewItem {
         switch self {
             case let .addMember(_, text):
                 let item = ItemListPeerActionItem(presentationData: ItemListPresentationData(presentationData), icon: PresentationResourcesItemList.addPersonIcon(tintsText ? (baseTheme ?? presentationData.theme) : presentationData.theme), title: text, alwaysPlain: true, sectionId: 0, height: .compactPeerList, color: .accent, editing: false, action: {
                     addMemberAction()
                 })
+                item.tintsText = tintsText
+                return item
+            case let .loadMore(_, isLoading):
+                let item = ItemListPeerActionItem(
+                    presentationData: ItemListPresentationData(presentationData),
+                    icon: nil,
+                    title: isLoading ? presentationData.strings.Channel_NotificationLoading : presentationData.strings.ChatList_Search_ShowMore,
+                    alwaysPlain: true,
+                    sectionId: 0,
+                    height: .compactPeerList,
+                    color: isLoading ? .disabled : .accent,
+                    editing: false,
+                    action: isLoading ? nil : loadMoreAction
+                )
                 item.tintsText = tintsText
                 return item
             case let .member(_, _, member):
@@ -276,12 +303,12 @@ private enum PeerMembersListEntry: Comparable, Identifiable {
     }
 }
 
-private func preparedTransition(from fromEntries: [PeerMembersListEntry], to toEntries: [PeerMembersListEntry], context: AccountContext, presentationData: PresentationData, tintsText: Bool, baseTheme: PresentationTheme?, enclosingPeer: EnginePeer, addMemberAction: @escaping () -> Void, action: @escaping (PeerInfoMember, PeerMembersListAction) -> Void, contextAction: ((PeerInfoMember, ASDisplayNode, ContextGesture?) -> Void)?) -> PeerMembersListTransaction {
+private func preparedTransition(from fromEntries: [PeerMembersListEntry], to toEntries: [PeerMembersListEntry], context: AccountContext, presentationData: PresentationData, tintsText: Bool, baseTheme: PresentationTheme?, enclosingPeer: EnginePeer, addMemberAction: @escaping () -> Void, loadMoreAction: @escaping () -> Void, action: @escaping (PeerInfoMember, PeerMembersListAction) -> Void, contextAction: ((PeerInfoMember, ASDisplayNode, ContextGesture?) -> Void)?) -> PeerMembersListTransaction {
     let (deleteIndices, indicesAndItems, updateIndices) = mergeListsStableWithUpdates(leftList: fromEntries, rightList: toEntries)
     
     let deletions = deleteIndices.map { ListViewDeleteItem(index: $0, directionHint: nil) }
-    let insertions = indicesAndItems.map { ListViewInsertItem(index: $0.0, previousIndex: $0.2, item: $0.1.item(context: context, presentationData: presentationData, tintsText: tintsText, baseTheme: baseTheme, enclosingPeer: enclosingPeer, addMemberAction: addMemberAction, action: action, contextAction: contextAction), directionHint: nil) }
-    let updates = updateIndices.map { ListViewUpdateItem(index: $0.0, previousIndex: $0.2, item: $0.1.item(context: context, presentationData: presentationData, tintsText: tintsText, baseTheme: baseTheme, enclosingPeer: enclosingPeer, addMemberAction: addMemberAction, action: action, contextAction: contextAction), directionHint: nil) }
+    let insertions = indicesAndItems.map { ListViewInsertItem(index: $0.0, previousIndex: $0.2, item: $0.1.item(context: context, presentationData: presentationData, tintsText: tintsText, baseTheme: baseTheme, enclosingPeer: enclosingPeer, addMemberAction: addMemberAction, loadMoreAction: loadMoreAction, action: action, contextAction: contextAction), directionHint: nil) }
+    let updates = updateIndices.map { ListViewUpdateItem(index: $0.0, previousIndex: $0.2, item: $0.1.item(context: context, presentationData: presentationData, tintsText: tintsText, baseTheme: baseTheme, enclosingPeer: enclosingPeer, addMemberAction: addMemberAction, loadMoreAction: loadMoreAction, action: action, contextAction: contextAction), directionHint: nil) }
     
     return PeerMembersListTransaction(deletions: deletions, insertions: insertions, updates: updates, animated: toEntries.count < fromEntries.count)
 }
@@ -311,7 +338,7 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
     private var currentEntries: [PeerMembersListEntry] = []
     private var enclosingPeer: EnginePeer?
     private var currentState: PeerInfoMembersState?
-    private var canLoadMore: Bool = false
+    private var blockedMemberIds: Set<EnginePeer.Id> = []
     private var enqueuedTransactions: [PeerMembersListTransaction] = []
     
     private var currentParams: (size: CGSize, isScrollingLockedAtTop: Bool)?
@@ -371,23 +398,51 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
         self.addSubnode(self.listNode)
         self.view.addSubview(self.listMaskView)
         
-        self.disposable = (combineLatest(queue: .mainQueue(),
-            membersContext.state,
-            self.presentationDataPromise.get(),
-            context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
-        )
-        |> deliverOnMainQueue).startStrict(next: { [weak self] state, presentationData, enclosingPeer in
+        let hidesBlockedMembers = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> map { $0.hideMessagesFromBlockedUsers }
+        |> distinctUntilChanged
+        let displayedMembers = combineLatest(membersContext.state, context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId)), hidesBlockedMembers)
+        |> mapToSignal { state, enclosingPeer, hidesBlockedMembers -> Signal<(PeerInfoMembersState, EnginePeer?, Set<EnginePeer.Id>), NoError> in
+            guard hidesBlockedMembers else {
+                return .single((state, enclosingPeer, []))
+            }
+            switch enclosingPeer {
+            case .legacyGroup?:
+                break
+            case let .channel(channel)?:
+                guard case .group = channel.info else {
+                    return .single((state, enclosingPeer, []))
+                }
+            default:
+                return .single((state, enclosingPeer, []))
+            }
+            let memberIds = Set(state.members.map(\.id).filter { $0.namespace == Namespaces.Peer.CloudUser && $0 != context.account.peerId })
+            guard !memberIds.isEmpty else {
+                return .single((state, enclosingPeer, []))
+            }
+            return context.engine.data.subscribe(EngineDataMap(memberIds.map(TelegramEngine.EngineData.Item.Peer.IsBlocked.init(id:))))
+            |> map { blocking in
+                return Set(blocking.compactMap { id, value in value.knownValue == true ? id : nil })
+            }
+            |> distinctUntilChanged
+            |> map { (state, enclosingPeer, $0) }
+        }
+        self.disposable = (combineLatest(queue: .mainQueue(), displayedMembers, self.presentationDataPromise.get())
+        |> deliverOnMainQueue).startStrict(next: { [weak self] displayed, presentationData in
+            let (state, enclosingPeer, blockedMemberIds) = displayed
             guard let strongSelf = self, let enclosingPeer = enclosingPeer else {
                 return
             }
             
             strongSelf.enclosingPeer = enclosingPeer
             strongSelf.currentState = state
+            strongSelf.blockedMemberIds = blockedMemberIds
             strongSelf.updateState(enclosingPeer: enclosingPeer, state: state, presentationData: presentationData)
         })
         
         self.listNode.visibleBottomContentOffsetChanged = { [weak self] offset in
-            guard let strongSelf = self, let state = strongSelf.currentState, case .ready(true) = state.dataState else {
+            guard let strongSelf = self, strongSelf.blockedMemberIds.isEmpty,
+                  let state = strongSelf.currentState, case .ready(true) = state.dataState else {
                 return
             }
             if case let .known(value) = offset, value < 100.0 {
@@ -489,12 +544,29 @@ public final class PeerInfoMembersPaneNode: ASDisplayNode, PeerInfoPaneNode, Pee
         if state.canAddMembers {
             entries.append(.addMember(presentationData.theme, presentationData.strings.GroupInfo_AddParticipant))
         }
-        for member in state.members {
+        for member in state.members where !self.blockedMemberIds.contains(member.id) {
             entries.append(.member(theme: presentationData.theme, index: entries.count, member: member))
+        }
+        // A filtered page may be too short to scroll. Request its next page explicitly.
+        if !self.blockedMemberIds.isEmpty {
+            switch state.dataState {
+            case .ready(true):
+                entries.append(.loadMore(presentationData.theme, isLoading: false))
+            case .loading(false):
+                entries.append(.loadMore(presentationData.theme, isLoading: true))
+            default:
+                break
+            }
         }
         
         let transaction = preparedTransition(from: self.currentEntries, to: entries, context: self.context, presentationData: presentationData, tintsText: self.animatesThemeChanges, baseTheme: self.animatesThemeChanges ? self.baseTheme?() : nil, enclosingPeer: enclosingPeer, addMemberAction: { [weak self] in
             self?.addMemberAction()
+        }, loadMoreAction: { [weak self] in
+            guard let self, !self.blockedMemberIds.isEmpty,
+                  let state = self.currentState, case .ready(true) = state.dataState else {
+                return
+            }
+            self.membersContext.loadMore()
         }, action: { [weak self] member, action in
             guard let self else {
                 return

@@ -20,8 +20,10 @@ final class NewsFeedAdsModel {
     private var lastPosts: [AnyHashable] = []
     /// The ads the last pass placed, by row identity.
     private(set) var placedAds: [NewsAdIdentity: NewsFeedAd] = [:]
+    private var hidesSponsoredPosts = AyuSettings.default.disableAds
     private var stateDisposable: Disposable?
-    /// A new answer (or the first): the rows need a pass.
+    private var settingsDisposable: Disposable?
+    /// The rows need a pass for a new answer or a visibility change.
     var updated: (() -> Void)?
 
     init(engine: TelegramEngine, feed: EngineFeedSponsoredMessagesFeed) {
@@ -41,10 +43,22 @@ final class NewsFeedAdsModel {
             }
             self.updated?()
         })
+        self.settingsDisposable = (engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> map { $0.disableAds }
+        |> distinctUntilChanged
+        |> deliverOnMainQueue).start(next: { [weak self] hidesSponsoredPosts in
+            guard let self, self.hidesSponsoredPosts != hidesSponsoredPosts else {
+                return
+            }
+            self.hidesSponsoredPosts = hidesSponsoredPosts
+            self.placedAds = self.placedAds.filter { self.isEligible($0.value) }
+            self.updated?()
+        })
     }
 
     deinit {
         self.stateDisposable?.dispose()
+        self.settingsDisposable?.dispose()
     }
 
     func releaseRequests() {
@@ -81,21 +95,26 @@ final class NewsFeedAdsModel {
         self.shown[opaqueId] = NewsShownAdAnchor(post: self.lastPosts[placement.afterPost], postAbove: placement.afterPost > 0 ? self.lastPosts[placement.afterPost - 1] : nil)
     }
 
+    private func isEligible(_ ad: NewsFeedAd) -> Bool {
+        guard let attribute = ad.attribute, !self.removedAdIds.contains(attribute.opaqueId) else {
+            return false
+        }
+        return !self.hidesSponsoredPosts || attribute.messageType != .sponsored
+    }
+
     /// The ad after each post for one pass of a list's rows (`posts`: the post rows' identities, in order).
     /// `debugFixture`: with `TG_NEWS_DEBUG_ADS=1` and no ad from the server, the fixture's ad, after the second post.
     func ads(posts: [AnyHashable], debugFixture: () -> NewsFeedAd?) -> [AnyHashable: NewsFeedAd] {
-        var answer = self.answer.filter { ad in
-            return ad.attribute.map { !self.removedAdIds.contains($0.opaqueId) } ?? false
-        }
+        var answer = self.answer.filter(self.isEligible)
         var slots = self.slots
         #if DEBUG
-        if newsDebugAds, answer.isEmpty, !self.removedAdIds.contains(NewsFeedAd.debugFixtureOpaqueId), let ad = debugFixture() {
+        if newsDebugAds, answer.isEmpty, !self.hidesSponsoredPosts, let ad = debugFixture(), self.isEligible(ad) {
             answer = [ad]
             slots = newsDebugAdSlots
             self.known[NewsFeedAd.debugFixtureOpaqueId] = ad
         }
         #endif
-        let shown = self.shown.filter { !self.removedAdIds.contains($0.key) && self.known[$0.key] != nil }
+        let shown = self.shown.filter { self.known[$0.key].map(self.isEligible) ?? false }
         let placements = newsAdPlacements(posts: posts, answer: answer.compactMap { $0.attribute?.opaqueId }, slots: slots, shown: shown)
         self.lastPlacements = placements
         self.lastPosts = posts

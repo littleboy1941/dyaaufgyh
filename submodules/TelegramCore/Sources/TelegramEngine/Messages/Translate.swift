@@ -232,6 +232,156 @@ public protocol ExperimentalInternalTranslationService: AnyObject {
 
 public var engineExperimentalInternalTranslationService: ExperimentalInternalTranslationService?
 
+/// One local translation request can include several messages, each with several poll fields.
+/// The service returns a dictionary, so order alone cannot identify the original option.
+struct AyuTranslationPart: Hashable {
+    let messageId: MessageId
+    let index: Int
+}
+
+enum AyuDeviceTranslationContent: Equatable {
+    case text(String)
+    case transcription(String)
+    case poll(question: String, options: [String], solution: String?)
+
+    init?(_ message: Message, accountPeerId: PeerId) {
+        guard message.author?.id != accountPeerId, EngineMessage(message).ayuCanFilterContent, message.richText == nil else {
+            return nil
+        }
+        // Plain system translations have no source ranges. Keep spoilers concealed in the original.
+        func containsSpoiler(_ entities: [MessageTextEntity]) -> Bool {
+            return entities.contains(where: { $0.type == .Spoiler })
+        }
+        if let poll = message.media.first(where: { $0 is TelegramMediaPoll }) as? TelegramMediaPoll {
+            guard !poll.text.isEmpty, !containsSpoiler(poll.textEntities),
+                  !poll.options.contains(where: { containsSpoiler($0.entities) }),
+                  !containsSpoiler(poll.results.solution?.entities ?? []) else {
+                return nil
+            }
+            self = .poll(question: poll.text, options: poll.options.map(\.text), solution: poll.results.solution?.text)
+        } else if !message.text.isEmpty {
+            guard !containsSpoiler(message.textEntitiesAttribute?.entities ?? []) else { return nil }
+            self = .text(message.text)
+        } else if let transcript = message.attributes.first(where: { $0 is AudioTranscriptionMessageAttribute }) as? AudioTranscriptionMessageAttribute,
+                  !transcript.isPending, transcript.error == nil, !transcript.text.isEmpty {
+            self = .transcription(transcript.text)
+        } else {
+            return nil
+        }
+    }
+
+    var parts: [String] {
+        switch self {
+        case let .text(text), let .transcription(text):
+            return [text]
+        case let .poll(question, options, solution):
+            return [question] + options + (solution.map { [$0] } ?? [])
+        }
+    }
+
+    var languageSample: String {
+        switch self {
+        case let .text(text), let .transcription(text):
+            return text
+        case let .poll(question, options, _):
+            return ([question] + options).joined(separator: " ")
+        }
+    }
+
+    func attribute(messageId: MessageId, results: [AnyHashable: String], toLang: String) -> TranslationMessageAttribute? {
+        var translated: [String] = []
+        for (index, original) in self.parts.enumerated() {
+            // Media-only options occupy their original slot, but need no translation.
+            if original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                translated.append(original)
+                continue
+            }
+            guard let text = results[AyuTranslationPart(messageId: messageId, index: index)],
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            translated.append(text)
+        }
+        guard let title = translated.first, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        switch self {
+        case .text, .transcription:
+            return TranslationMessageAttribute(text: title, entities: [], toLang: toLang)
+        case let .poll(_, options, solution):
+            let additional = translated.dropFirst().prefix(options.count).map { TranslationMessageAttribute.Additional(text: $0, entities: []) }
+            let explanation = solution.map { _ in TranslationMessageAttribute.Additional(text: translated[1 + options.count], entities: []) }
+            return TranslationMessageAttribute(text: title, entities: [], additional: additional, pollSolution: explanation, toLang: toLang)
+        }
+    }
+}
+
+public extension EngineMessage {
+    /// Detect the chat language from the same eligible content the device can translate.
+    func ayuDeviceTranslationLanguageSample(accountPeerId: EnginePeer.Id) -> String? {
+        return AyuDeviceTranslationContent(self._asMessage(), accountPeerId: accountPeerId)?.languageSample
+    }
+}
+
+// Keep this path separate from translateMessages: even when it prefers iOS, that
+// method can still request translations of rich documents, polls and transcripts.
+extension TelegramEngine {
+    public func ayuTranslateOnDevice(messageIds: [EngineMessage.Id], fromLang: String?, toLang: String) -> Signal<Never, NoError> {
+        guard let service = engineExperimentalInternalTranslationService, let fromLang,
+              !fromLang.isEmpty, !toLang.isEmpty, fromLang != toLang, !messageIds.isEmpty else {
+            return .complete()
+        }
+        let account = self.account
+        return account.postbox.transaction { transaction -> [MessageId: AyuDeviceTranslationContent] in
+            guard transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self)?.ayuDeviceTranslationAvailable == true else {
+                return [:]
+            }
+            var texts: [MessageId: AyuDeviceTranslationContent] = [:]
+            for id in messageIds {
+                guard let message = transaction.getMessage(id),
+                      !message.attributes.contains(where: { ($0 as? TranslationMessageAttribute)?.toLang == toLang }) else {
+                    continue
+                }
+                texts[id] = AyuDeviceTranslationContent(message, accountPeerId: account.peerId)
+            }
+            return texts
+        }
+        |> mapToSignal { texts -> Signal<Never, NoError> in
+            var requests: [AnyHashable: String] = [:]
+            for (id, content) in texts {
+                for (index, text) in content.parts.enumerated() where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    requests[AyuTranslationPart(messageId: id, index: index)] = text
+                }
+            }
+            guard !requests.isEmpty else { return .complete() }
+            return service.translate(texts: requests, fromLang: fromLang, toLang: toLang)
+            |> mapToSignal { results -> Signal<Never, NoError> in
+                guard let results else { return .complete() }
+                return account.postbox.transaction { transaction -> Void in
+                    guard transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self)?.ayuDeviceTranslationAvailable == true else {
+                        return
+                    }
+                    for (id, original) in texts {
+                        guard let translation = original.attribute(messageId: id, results: results, toLang: toLang) else { continue }
+                        transaction.updateMessage(id) { message in
+                            guard !message.attributes.contains(where: { ($0 as? TranslationMessageAttribute)?.toLang == toLang }),
+                                  AyuDeviceTranslationContent(message, accountPeerId: account.peerId) == original else { return .skip }
+                            var attributes = message.attributes.filter { !($0 is TranslationMessageAttribute) }
+                            attributes.append(translation)
+                            return .update(StoreMessage(
+                                id: message.id, customStableId: nil, globallyUniqueId: message.globallyUniqueId,
+                                groupingKey: message.groupingKey, threadId: message.threadId, timestamp: message.timestamp,
+                                flags: StoreMessageFlags(message.flags), tags: message.tags, globalTags: message.globalTags,
+                                localTags: message.localTags, forwardInfo: message.forwardInfo.flatMap(StoreMessageForwardInfo.init),
+                                authorId: message.author?.id, text: message.text, attributes: attributes, media: message.media
+                            ))
+                        }
+                    }
+                }
+                |> ignoreValues
+            }
+        }
+    }
+}
+
 /// Translates rich messages (those carrying a `RichTextMessageAttribute`) by id via
 /// `messages.translateRichMessage`, stores each result as a `TranslationMessageAttribute` with the
 /// translated `InstantPage` (unless `storeTranslation` is false), and returns the pages keyed by message id.

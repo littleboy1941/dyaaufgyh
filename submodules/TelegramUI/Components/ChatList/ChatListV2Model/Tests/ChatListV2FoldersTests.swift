@@ -28,6 +28,12 @@ final class ChatListV2FoldersTests: XCTestCase {
         XCTAssertEqual(chatListV2ResolvedFolderSelection(selected: nil, previousOrder: [], order: [.all, .filter(1)], first: .filter(1)), .filter(1))
     }
 
+    func testLockedFoldersCannotRemainSelected() {
+        XCTAssertEqual(chatListV2ResolvedFolderSelection(selected: nil, previousOrder: [], order: [.all], first: .filter(1)), .all)
+        XCTAssertEqual(chatListV2ResolvedFolderSelection(selected: .filter(3), previousOrder: [.filter(1), .filter(2), .filter(3), .all], order: [.filter(1), .all], first: .filter(1)), .filter(1))
+        XCTAssertEqual(chatListV2ResolvedFolderSelection(selected: .all, previousOrder: [.all, .filter(1)], order: [.filter(1), .all], first: .filter(1)), .all)
+    }
+
     func testAFolderThatStaysStaysSelected() {
         XCTAssertEqual(chatListV2ResolvedFolderSelection(selected: .filter(2), previousOrder: [.all, .filter(1), .filter(2)], order: [.all, .filter(2)], first: .all), .filter(2))
     }
@@ -66,6 +72,27 @@ final class ChatListV2FoldersTests: XCTestCase {
 
     func testSeveralFoldersSwipeBothWays() {
         XCTAssertEqual(self.directions(), .both)
+    }
+
+    func testFolderSwipesCanBeDisabledWithoutDisablingTheCamera() {
+        func directions(first: Bool, tabs: Bool = false, camera: Bool = true, moving: Bool = false, pages: Bool = false) -> ChatListV2PagerDirections {
+            return chatListV2PagerDirections(folderCount: 3, storyPostingAvailable: true, hasActiveCall: false, isRoot: true, offset: .known(0.0), storiesInset: 0.0, isListMoving: moving, firstFolderSelected: first, isEditing: false, leavesOutwardSwipesToTabs: tabs, folderSwipesEnabled: pages, storySwipesEnabled: camera)
+        }
+        XCTAssertEqual(directions(first: true), .rightFromLeftEdge)
+        XCTAssertEqual(directions(first: false), .none)
+        XCTAssertEqual(directions(first: true, moving: true), .none)
+        XCTAssertEqual(directions(first: true, tabs: true), .none)
+        XCTAssertEqual(directions(first: true, camera: false), .none)
+        XCTAssertEqual(directions(first: true, camera: false, pages: true), .towardsNext)
+        XCTAssertEqual(directions(first: false, camera: false, pages: true), .both)
+    }
+
+    func testReversingACameraDragCannotChangeFoldersWhenDisabled() {
+        for translation: CGFloat in [-320.0, -30.0, 0.0, 30.0, 320.0] {
+            for velocity: CGFloat in [-300.0, 0.0, 300.0] {
+                XCTAssertEqual(chatListV2PagerReleaseIndex(translation: translation, velocity: velocity, width: 400.0, selectedIndex: 0, maxIndex: 3, folderSwipesEnabled: false), 0)
+            }
+        }
     }
 
     func testOneFolderWithoutStoryPostingDoesNotSwipe() {

@@ -196,6 +196,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
     private var validLayout: (width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, bottomInset: CGFloat, additionalSideInsets: UIEdgeInsets, maxHeight: CGFloat, maxOverlayHeight: CGFloat, metrics: LayoutMetrics, isSecondary: Bool, isMediaInputExpanded: Bool, deviceMetrics: DeviceMetrics)?
     private var presentationInterfaceState: ChatPresentationInterfaceState?
     private var actions: ChatAvailableMessageActions?
+    private var ayuLocalTags = false
     
     private var theme: PresentationTheme
     private let peerMedia: Bool
@@ -279,14 +280,27 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
         
         if self.selectedMessages.isEmpty {
             self.actions = nil
+            self.ayuLocalTags = false
             if let (width, leftInset, rightInset, bottomInset, additionalSideInsets, maxHeight, maxOverlayHeight, metrics, isSecondary, isMediaInputExpanded, deviceMetrics) = self.validLayout, let interfaceState = self.presentationInterfaceState {
                 let _ = self.updateLayout(width: width, leftInset: leftInset, rightInset: rightInset, bottomInset: bottomInset, additionalSideInsets: additionalSideInsets, maxHeight: maxHeight, maxOverlayHeight: maxOverlayHeight, isSecondary: isSecondary, transition: .immediate, interfaceState: interfaceState, metrics: metrics, deviceMetrics: deviceMetrics, isMediaInputExpanded: isMediaInputExpanded)
             }
             self.canDeleteMessagesDisposable.set(nil)
         } else if let context = self.context {
-            self.canDeleteMessagesDisposable.set((context.sharedContext.chatAvailableMessageActions(engine: context.engine, accountPeerId: context.account.peerId, messageIds: self.selectedMessages, keepUpdated: true)
-            |> deliverOnMainQueue).startStrict(next: { [weak self] actions in
-                if let strongSelf = self {
+            let requestedIds = self.selectedMessages
+            self.actions = nil
+            self.ayuLocalTags = false
+            self.canDeleteMessagesDisposable.set((combineLatest(
+                context.sharedContext.chatAvailableMessageActions(engine: context.engine, accountPeerId: context.account.peerId, messageIds: requestedIds, keepUpdated: true),
+                context.engine.ayuCommonSavedReactions(ids: requestedIds)
+            )
+            |> deliverOnMainQueue).startStrict(next: { [weak self] actions, localTags in
+                if let strongSelf = self, strongSelf.selectedMessages == requestedIds {
+                    var actions = actions
+                    strongSelf.ayuLocalTags = localTags != nil
+                    if let localTags {
+                        actions.setTag = true
+                        actions.editTags = localTags
+                    }
                     strongSelf.actions = actions
                     if let (width, leftInset, rightInset, bottomInset, additionalSideInsets, maxHeight, maxOverlayHeight: maxOverlayHeight, metrics, isSecondary, isMediaInputExpanded, deviceMetrics) = strongSelf.validLayout, let interfaceState = strongSelf.presentationInterfaceState {
                         let _ = strongSelf.updateLayout(width: width, leftInset: leftInset, rightInset: rightInset, bottomInset: bottomInset, additionalSideInsets: additionalSideInsets, maxHeight: maxHeight, maxOverlayHeight: maxOverlayHeight, isSecondary: isSecondary, transition: .immediate, interfaceState: interfaceState, metrics: metrics, deviceMetrics: deviceMetrics, isMediaInputExpanded: isMediaInputExpanded)
@@ -341,12 +355,15 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
             return
         }
         
+        let selectedIds = self.selectedMessages
+        let local = self.ayuLocalTags
         let reactionItems: Signal<[ReactionItem], NoError> = tagMessageReactions(context: context, subPeerId: self.presentationInterfaceState?.chatLocation.threadId.flatMap(EnginePeer.Id.init))
         
         let _ = (reactionItems
         |> take(1)
         |> deliverOnMainQueue).start(next: { [weak self] reactionItems in
-            guard let self, let actions = self.actions, let context = self.context else {
+            guard let self, let actions = self.actions, actions.setTag, let context = self.context,
+                  self.ayuLocalTags == local, self.selectedMessages == selectedIds else {
                 return
             }
             
@@ -360,7 +377,7 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
                 selectedItems: actions.editTags,
                 title: actions.editTags.isEmpty ? presentationData.strings.Chat_ReactionSelectionTitleAddTag : presentationData.strings.Chat_ReactionSelectionTitleEditTag,
                 reactionsLocked: false,
-                alwaysAllowPremiumReactions: false,
+                alwaysAllowPremiumReactions: local,
                 allPresetReactionsAreAvailable: true,
                 getEmojiContent: { animationCache, animationRenderer in
                     let mappedReactionItems: [EmojiComponentReactionItem] = reactionItems.map { reaction -> EmojiComponentReactionItem in
@@ -406,7 +423,17 @@ public final class ChatMessageSelectionInputPanelNode: ChatInputPanelNode {
                     return
                 }
                 
+                guard self.ayuLocalTags == local, self.selectedMessages == selectedIds else {
+                    self.reactionOverlayContainer.dismissReactionSelection()
+                    return
+                }
                 self.interfaceInteraction?.cancelMessageSelection(.animated(duration: 0.4, curve: .spring))
+
+                if local {
+                    let _ = context.engine.ayuSetSavedReaction(ids: selectedIds, reaction: updateReaction, selected: !actions.editTags.contains(updateReaction.reaction)).startStandalone()
+                    self.reactionOverlayContainer.dismissReactionSelection()
+                    return
+                }
                 
                 if actions.editTags.contains(updateReaction.reaction) {
                     var reactions = actions.editTags

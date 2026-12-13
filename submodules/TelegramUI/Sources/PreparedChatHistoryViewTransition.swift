@@ -30,8 +30,8 @@ func chatHistoryListIndex(ofMessageId messageId: EngineMessage.Id, in view: Chat
     return nil
 }
 
-// The list index and id of the history's newest message, past the sponsored messages shown after it, and whether it is a
-// live draft (a streamed reply still coming in). Nil when the newest entry that is not a sponsored message is not a message.
+// The list index and id of the history's newest message, past sponsored and archived rows, and whether it is a
+// live draft (a streamed reply still coming in). Stop at ordinary service rows.
 func chatHistoryNewestMessageListIndex(in view: ChatHistoryView) -> (index: Int, id: EngineMessage.Id, isLiveDraft: Bool)? {
     var index = 0
     for entry in view.filteredEntries.reversed() {
@@ -45,6 +45,8 @@ func chatHistoryNewestMessageListIndex(in view: ChatHistoryView) -> (index: Int,
                 return (index, message.id, false)
             }
             return nil
+        case .AyuArchiveEntry:
+            break
         default:
             return nil
         }
@@ -207,7 +209,7 @@ func preparedChatHistoryViewTransition(from fromView: ChatHistoryView?, to toVie
                 if scrollToItem == nil {
                     var index = toView.filteredEntries.count - 1
                     for entry in toView.filteredEntries {
-                        if entry.index >= unreadIndex {
+                        if !entry.isAyuArchiveEntry, entry.index >= unreadIndex {
                             scrollToItem = ListViewScrollToItem(index: index, position: .bottom(0.0), animated: false, curve: curve,  directionHint: .Down)
                             break
                         }
@@ -217,7 +219,7 @@ func preparedChatHistoryViewTransition(from fromView: ChatHistoryView?, to toVie
                     if let currentScrollToItem = scrollToItem {
                         index = 0
                         for entry in toView.filteredEntries.reversed() {
-                            if index > currentScrollToItem.index {
+                            if !entry.isAyuArchiveEntry, index > currentScrollToItem.index {
                                 if entry.index.timestamp > 10 {
                                     break
                                 } else if case .ChatInfoEntry = entry {
@@ -233,7 +235,7 @@ func preparedChatHistoryViewTransition(from fromView: ChatHistoryView?, to toVie
                 if scrollToItem == nil {
                     var index = 0
                     for entry in toView.filteredEntries.reversed() {
-                        if entry.index < unreadIndex {
+                        if !entry.isAyuArchiveEntry, entry.index < unreadIndex {
                             scrollToItem = ListViewScrollToItem(index: index, position: .bottom(0.0), animated: false, curve: curve, directionHint: .Down)
                             break
                         }
@@ -243,7 +245,7 @@ func preparedChatHistoryViewTransition(from fromView: ChatHistoryView?, to toVie
             case let .positionRestoration(scrollIndex, relativeOffset):
                 var index = toView.filteredEntries.count - 1
                 for entry in toView.filteredEntries {
-                    if entry.index >= scrollIndex {
+                    if !entry.isAyuArchiveEntry, entry.index >= scrollIndex {
                         scrollToItem = ListViewScrollToItem(index: index, position: .top(relativeOffset), animated: false, curve: curve,  directionHint: .Down)
                         break
                     }
@@ -253,7 +255,7 @@ func preparedChatHistoryViewTransition(from fromView: ChatHistoryView?, to toVie
                 if scrollToItem == nil {
                     var index = 0
                     for entry in toView.filteredEntries.reversed() {
-                        if entry.index < scrollIndex {
+                        if !entry.isAyuArchiveEntry, entry.index < scrollIndex {
                             scrollToItem = ListViewScrollToItem(index: index, position: .top(0.0), animated: false, curve: curve, directionHint: .Down)
                             break
                         }
@@ -307,7 +309,9 @@ func preparedChatHistoryViewTransition(from fromView: ChatHistoryView?, to toVie
                             break
                         }
                     } else {
-                        if scrollIndex.index.isLessOrEqual(to: entry.index) {
+                        // A jump to either end includes the whole visible list.
+                        // Only a message-specific jump needs a real message.
+                        if scrollIndex.index == .lowerBound || !entry.isAyuArchiveEntry, scrollIndex.index.isLessOrEqual(to: entry.index) {
                             scrollToItem = ListViewScrollToItem(index: index, position: position, animated: animated, curve: curve, directionHint: directionHint, displayLink: displayLink)
                             break
                         }
@@ -318,7 +322,7 @@ func preparedChatHistoryViewTransition(from fromView: ChatHistoryView?, to toVie
                 if scrollToItem == nil {
                     var index = 0
                     for entry in toView.filteredEntries.reversed() {
-                        if !scrollIndex.index.isLess(than: entry.index) {
+                        if scrollIndex.index == .upperBound || !entry.isAyuArchiveEntry, !scrollIndex.index.isLess(than: entry.index) {
                             scrolledToSomeIndex = true
                             scrollToItem = ListViewScrollToItem(index: index, position: position, animated: animated, curve: curve, directionHint: directionHint)
                             break

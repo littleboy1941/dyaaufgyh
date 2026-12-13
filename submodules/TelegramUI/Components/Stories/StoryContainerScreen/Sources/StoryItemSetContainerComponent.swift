@@ -4829,7 +4829,8 @@ public final class StoryItemSetContainerComponent: Component {
                             if let story {
                                 let context = component.context
                                 let peerId = component.slice.effectivePeer.id
-                                let currentResult: ResolvedUrl = .story(peerId: peerId, id: component.slice.item.storyItem.id)
+                                let currentStoryId = EngineStoryId(peerId: peerId, id: component.slice.item.storyItem.id)
+                                let currentResult: ResolvedUrl = .story(peerId: currentStoryId.peerId, id: currentStoryId.id)
                                 
                                 self.sendMessageContext.openResolved(view: self, result: .story(peerId: peer.id, id: story.id), completion: { [weak self] in
                                     guard let self, let controller = self.component?.controller() as? StoryContainerScreen else {
@@ -4855,7 +4856,7 @@ public final class StoryItemSetContainerComponent: Component {
                                                 },
                                                 dismissInput: {
                                                 },
-                                                contentContext: nil,
+                                                contentContext: currentStoryId,
                                                 progress: nil,
                                                 completion: { [weak nextController] in
                                                     Queue.mainQueue().after(0.5) {
@@ -6134,32 +6135,42 @@ public final class StoryItemSetContainerComponent: Component {
         }
         
         private func requestSave() {
-            guard let component = self.component, let peerReference = PeerReference(component.slice.effectivePeer) else {
+            guard let component = self.component,
+                  let controller = component.controller(),
+                  let peerReference = PeerReference(component.slice.effectivePeer),
+                  !component.slice.item.storyItem.isPending else {
                 return
             }
-            
+
             let saveScreen = SaveProgressScreen(context: component.context, content: .progress(component.strings.Story_TooltipSaving, 0.0))
-            component.controller()?.present(saveScreen, in: .current)
-            
+            controller.present(saveScreen, in: .current)
+
             let stringSaving = component.strings.Story_TooltipSaving
             let stringSaved = component.strings.Story_TooltipSaved
-            
-            let disposable = (saveToCameraRoll(context: component.context, userLocation: .peer(peerReference.id), customUserContentType: .story, mediaReference: .story(peer: peerReference, id: component.slice.item.storyItem.id, media: component.slice.item.storyItem.media._asMedia()))
+
+            let story = component.slice.item.storyItem
+            let reference: AnyMediaReference = .story(peer: peerReference, id: story.id, media: story.media._asMedia())
+            let disposable = (ayuSaveToCameraRoll(context: component.context, userLocation: .peer(peerReference.id), customUserContentType: .story, mediaReference: reference)
             |> deliverOnMainQueue).start(next: { [weak saveScreen] progress in
+                saveScreen?.content = .progress(stringSaving, progress)
+            }, error: { [weak saveScreen] error in
                 guard let saveScreen else {
                     return
                 }
-                saveScreen.content = .progress(stringSaving, progress)
+                saveScreen.dismiss()
+                if case .saveFailed = error {
+                    let presentationData = component.context.sharedContext.currentPresentationData.with { $0 }.withUpdated(theme: component.theme)
+                    component.presentController(standardTextAlertController(
+                        theme: AlertControllerTheme(presentationData: presentationData),
+                        title: nil,
+                        text: "Не удалось сохранить медиа в галерею.",
+                        actions: [TextAlertAction(type: .defaultAction, title: component.strings.Common_OK, action: {})]
+                    ), nil)
+                }
             }, completed: { [weak saveScreen] in
-                guard let saveScreen else {
-                    return
-                }
-                saveScreen.content = .completion(stringSaved)
-                Queue.mainQueue().after(3.0, { [weak saveScreen] in
-                    saveScreen?.dismiss()
-                })
+                saveScreen?.content = .completion(stringSaved)
             })
-            
+
             saveScreen.cancelled = {
                 disposable.dispose()
             }
@@ -7271,7 +7282,8 @@ public final class StoryItemSetContainerComponent: Component {
                     TelegramEngine.EngineData.Item.NotificationSettings.Global(),
                     TelegramEngine.EngineData.Item.Contacts.Top(),
                     TelegramEngine.EngineData.Item.Peer.IsContact(id: component.slice.effectivePeer.id),
-                    TelegramEngine.EngineData.Item.Peer.Peer(id: component.context.account.peerId)
+                    TelegramEngine.EngineData.Item.Peer.Peer(id: component.context.account.peerId),
+                    TelegramEngine.EngineData.Item.Configuration.Ayu()
                 ),
                 translationSettings,
                 baseRatePromise.get()
@@ -7281,7 +7293,7 @@ public final class StoryItemSetContainerComponent: Component {
                     return
                 }
                 
-                let (settings, globalSettings, topSearchPeers, isContact, accountPeer) = result
+                let (settings, globalSettings, topSearchPeers, isContact, accountPeer, ayuSettings) = result
                 
                 guard case let .user(accountUser) = accountPeer else {
                     return
@@ -7435,11 +7447,12 @@ public final class StoryItemSetContainerComponent: Component {
                     
                     if !component.slice.item.storyItem.isMy, case let .file(file) = component.slice.item.storyItem.media, file.isVideo {
                         let isHq = component.slice.additionalPeerData.preferHighQualityStories
+                        let canSelectQuality = accountUser.isPremium || ayuSettings.localPremium
                         items.append(.action(ContextMenuActionItem(text: isHq ? component.strings.Story_ContextMenuSD : component.strings.Story_ContextMenuHD, icon: { theme in
                             if isHq {
                                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/QualitySd"), color: theme.contextMenu.primaryColor)
                             } else {
-                                return generateTintedImage(image: UIImage(bundleImageName: accountUser.isPremium ? "Chat/Context Menu/QualityHd" : "Chat/Context Menu/QualityHdLocked"), color: theme.contextMenu.primaryColor)
+                                return generateTintedImage(image: UIImage(bundleImageName: canSelectQuality ? "Chat/Context Menu/QualityHd" : "Chat/Context Menu/QualityHdLocked"), color: theme.contextMenu.primaryColor)
                             }
                         }, action: { [weak self] _, a in
                             a(.default)
@@ -7448,7 +7461,7 @@ public final class StoryItemSetContainerComponent: Component {
                                 return
                             }
                             
-                            if !component.slice.additionalPeerData.preferHighQualityStories && !accountUser.isPremium {
+                            if !component.slice.additionalPeerData.preferHighQualityStories && !canSelectQuality {
                                 self.presentQualityUpgradeScreen()
                                 
                                 return

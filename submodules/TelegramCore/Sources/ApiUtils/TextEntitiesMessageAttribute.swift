@@ -55,6 +55,7 @@ func apiEntitiesFromMessageTextEntities(_ entities: [MessageTextEntity], associa
         case .Spoiler:
             apiEntities.append(.messageEntitySpoiler(.init(offset: offset, length: length)))
         case let .CustomEmoji(_, fileId):
+            if AyuEmojiLinks.hasLegacyLink(entity, in: entities) { continue }
             apiEntities.append(.messageEntityCustomEmoji(.init(offset: offset, length: length, documentId: fileId)))
         case let .FormattedDate(format, date):
             var flags: Int32 = 0

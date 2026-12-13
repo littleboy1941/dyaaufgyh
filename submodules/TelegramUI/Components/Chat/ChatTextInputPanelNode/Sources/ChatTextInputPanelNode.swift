@@ -196,6 +196,35 @@ private func makeTextInputTheme(context: AccountContext, interfaceState: ChatPre
     )
 }
 
+/// A plugin yields plain text. Replacing a spoiler, mention or a styled run with that
+/// text would silently discard its attributes. Use the semantic model, as the view
+/// also carries presentation-only fonts and colors on otherwise plain text.
+func ayuCanReplaceDraftSelection(in content: ChatInputContent, range: NSRange, text: String) -> Bool {
+    let plain = content.plainText
+    guard range.location >= 0, range.location <= plain.utf16.count, range.length > 0,
+          range.length <= plain.utf16.count - range.location, !text.contains("\u{fffc}"),
+          let indices = Range(range, in: plain), plain[indices].utf8.elementsEqual(text.utf8) else { return false }
+
+    let selection = ChatInputSelection(nsRange: range, in: content)
+    guard let first = selection.start.path.first?.blockIndex, let last = selection.end.path.first?.blockIndex,
+          first <= last, content.blocks.indices.contains(first), content.blocks.indices.contains(last) else { return false }
+    for index in first ... last {
+        guard case let .paragraph(paragraph) = content.blocks[index],
+              paragraph.style == .body, paragraph.list == nil else { return false }
+        let lower = index == first ? selection.start.offset : 0
+        let upper = index == last ? selection.end.offset : Int.max
+        var offset = 0
+        for run in paragraph.runs {
+            let end = offset + run.text.utf16.count
+            if offset < upper && end > lower && run.attributes != ChatInputInlineAttributes() {
+                return false
+            }
+            offset = end
+        }
+    }
+    return true
+}
+
 public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDelegate, ChatInputTextNodeDelegate {
     private enum AudioRecordingRemoveAnimationState {
         case recordingToAttachButton
@@ -330,6 +359,24 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     /// Takes the context explicitly so the panel does not have to capture it.
     public var pastedMarkdownParser: ((AccountContext, String) -> ChatInputContent?)?
     public var textInputAccessoryPanel: ((_ context: AccountContext, _ chatPresentationInterfaceState: ChatPresentationInterfaceState, _ chatControllerInteraction: ChatControllerInteraction?, _ interfaceInteraction: ChatPanelInterfaceInteraction?) -> [ChatTextInputAccessoryPanelCandidate]?)?
+    // Supplied by TelegramUI so this target need not import SettingsUI.
+    // The edit menu is synchronous. Keep its choices warm without doing
+    // file I/O on the main queue, then re-read the choice before each action.
+    public var ayuDraftPlugin: ((AccountContext) -> Signal<[(id: UUID, name: String, transform: (String) -> String?)], NoError>)? {
+        didSet { self.bindAyuDraftChoices() }
+    }
+    private let ayuDraftDisposable = MetaDisposable()
+    private var ayuDraftChoices: [(id: UUID, name: String, transform: (String) -> String?)] = []
+
+    private func bindAyuDraftChoices() {
+        self.ayuDraftDisposable.set(nil)
+        self.ayuDraftChoices = []
+        guard let context = self.context, let provider = self.ayuDraftPlugin else { return }
+        self.ayuDraftDisposable.set((provider(context) |> deliverOnMainQueue).startStrict(next: { [weak self] choices in
+            guard let self, self.context === context else { return }
+            self.ayuDraftChoices = choices
+        }))
+    }
     public var textInputContextPanel: ((_ context: AccountContext, _ chatPresentationInterfaceState: ChatPresentationInterfaceState, _ chatControllerInteraction: ChatControllerInteraction?, _ interfaceInteraction: ChatPanelInterfaceInteraction?, _ current: ChatInputContextPanelNode?) -> ChatInputContextPanelNode?)?
     
     public var updateActivity: () -> Void = { }
@@ -477,6 +524,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             self.sendActionButtons.micButton.statusBarHost = self.context?.sharedContext.mainWindow?.statusBarHost
             self.mediaActionButtons.micButton.statusBarHost = self.context?.sharedContext.mainWindow?.statusBarHost
             if self.context !== oldValue {
+                self.bindAyuDraftChoices()
                 self.dictationLanguageUsage = nil
                 if let context = self.context {
                     self.dictationLanguageUsageDisposable.set((context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: ApplicationSpecificPreferencesKeys.dictationLanguageUsage))
@@ -1250,6 +1298,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     
     deinit {
         self.statusDisposable.dispose()
+        self.ayuDraftDisposable.dispose()
         self.agentSettingsDisposable.dispose()
         self.agentModelsDisposable.dispose()
         self.agentSetModelDisposable.dispose()
@@ -4909,7 +4958,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
                                 self.dismissedEmojiSuggestionPosition = nil
                                 
                                 if beginRequest {
-                                    suggestionContext.disposable.set((EmojiSuggestionsComponent.suggestionData(context: context, isSavedMessages: self.presentationInterfaceState?.chatLocation.peerId == self.context?.account.peerId, query: String(lastCharacter))
+                                    suggestionContext.disposable.set((EmojiSuggestionsComponent.suggestionData(context: context, isSavedMessages: self.presentationInterfaceState?.chatLocation.peerId == self.context?.account.peerId, query: String(lastCharacter), ayuAllowLocalPremium: self.presentationInterfaceState?.chatLocation.peerId?.namespace != Namespaces.Peer.SecretChat)
                                     |> deliverOnMainQueue).startStrict(next: { [weak self, weak suggestionContext] result in
                                         guard let strongSelf = self, let suggestionContext = suggestionContext, strongSelf.currentEmojiSuggestion === suggestionContext else {
                                             return
@@ -5196,13 +5245,12 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         let _ = context
         let _ = accountPeerId
         
-        return context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: accountPeerId))
-        |> map { peer -> Bool in
-            var hasPremium = false
-            if case let .user(user) = peer, user.isPremium {
-                hasPremium = true
-            }
-            return hasPremium
+        return context.engine.data.get(
+            TelegramEngine.EngineData.Item.Peer.Peer(id: accountPeerId),
+            TelegramEngine.EngineData.Item.Configuration.Ayu()
+        )
+        |> map { peer, ayuSettings -> Bool in
+            return (peer?.isPremium ?? false) || (ayuSettings.localPremium && chatPeerId.namespace != Namespaces.Peer.SecretChat)
         }
         |> deliverOnMainQueue
         |> map { [weak self, weak itemLayer] hasPremium -> (UIView, CGRect, PeekControllerContent)? in
@@ -5262,7 +5310,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
                         return
                     }
 
-                    let _ = context.engine.accountData.setEmojiStatus(file: file, expirationDate: nil).startStandalone()
+                    let _ = context.engine.ayuSetPickerStatus(file: file).startStandalone()
                     
                     var animateInAsReplacement = false
                     animateInAsReplacement = false
@@ -5993,7 +6041,13 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             })
             
             let formatMenu = UIMenu(title: self.strings?.TextFormat_Format ?? "Format", image: nil, children: children)
-            actions.insert(formatMenu, at: 1)
+            actions.insert(formatMenu, at: min(1, actions.count))
+        }
+        if let calculate = self.calculatorMenuAction(for: richTextInputNode) {
+            actions.insert(calculate, at: min(2, actions.count))
+        }
+        if let rule = self.draftPluginMenuAction(for: richTextInputNode) {
+            actions.insert(rule, at: min(3, actions.count))
         }
         return UIMenu(children: actions)
     }
@@ -6077,7 +6131,164 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         var elements = defaultElements.filter { ($0 as? UIMenu)?.identifier != UIMenu.Identifier("org.telegram.RichTextEditor.format") }
         let insertIndex = min(1, elements.count)
         elements.insert(formatMenu, at: insertIndex)
+        if let calculate = self.calculatorMenuAction(for: richTextInputNode) {
+            elements.insert(calculate, at: insertIndex + 1)
+        }
+        if let rule = self.draftPluginMenuAction(for: richTextInputNode) {
+            elements.insert(rule, at: min(insertIndex + 2, elements.count))
+        }
         return elements
+    }
+
+    private func selectedArithmeticText(in inputNode: ChatRichTextInputNode) -> String? {
+        if inputNode.usesNativeRichTextEngine && self.useInputDecEngineEditor {
+            return inputNode.selectedRichText()
+        }
+        let range = inputNode.selectedRange
+        let text = inputNode.usesNativeRichTextEngine ? self.inputTextState.inputText : inputNode.attributedText
+        guard let text, let selection = self.arithmeticText(in: text, range: range) else {
+            return nil
+        }
+        if inputNode.usesNativeRichTextEngine && selection != inputNode.selectedRichText() {
+            return nil
+        }
+        return selection
+    }
+
+    private func arithmeticText(in text: NSAttributedString, range: NSRange) -> String? {
+        guard range.location >= 0, range.location <= text.length,
+              range.length > 0, range.length <= text.length - range.location else {
+            return nil
+        }
+        return (text.string as NSString).substring(with: range)
+    }
+
+    private func selectionReplacement(in inputNode: ChatRichTextInputNode, expression: String) -> (String) -> Void {
+        let range = inputNode.selectedRange
+        return { [weak self, weak inputNode] result in
+            guard let self, let inputNode, self.richTextInputNode === inputNode,
+                  inputNode.selectedRange == range, self.selectedArithmeticText(in: inputNode) == expression else {
+                return
+            }
+            let replacement = NSAttributedString(string: result)
+            if inputNode.insertTextOnUsersBehalf(replacement) {
+                return
+            }
+
+            let edit: (ChatTextInputState) -> ChatTextInputState = { state in
+                guard state.selectionRange.lowerBound == range.location, state.selectionRange.count == range.length,
+                      self.arithmeticText(in: state.inputText, range: range) == expression else {
+                    return state
+                }
+                return state.replacingFlatRange(range, with: replacement)
+            }
+            if let textView = inputNode.inputView as? ChatInputTextView, self.pasteThroughTextInput(replacement, textView: textView) {
+                return
+            }
+            if !self.performLegacyFormatShortcut(edit) {
+                self.interfaceInteraction?.updateTextInputStateAndMode { current, inputMode in
+                    return (edit(current), inputMode)
+                }
+            }
+        }
+    }
+
+    @available(iOS 13.0, *)
+    private func draftPluginMenuAction(for inputNode: ChatRichTextInputNode) -> UIMenuElement? {
+        guard let context = self.context, !self.ayuDraftChoices.isEmpty,
+              let state = self.presentationInterfaceState, state.chatLocation.peerId != nil,
+              state.interfaceState.editMessage == nil, state.editMessageState == nil,
+              let controller = self.interfaceInteraction?.chatController(),
+              let selection = self.selectedArithmeticText(in: inputNode),
+              !selection.isEmpty, selection.utf8.count <= 4096 else { return nil }
+        let location = state.chatLocation
+        let range = inputNode.selectedRange
+        guard range.location >= 0, range.length > 0, range.location <= Int.max - range.length else { return nil }
+        let snapshot = self.inputTextState
+        guard ayuCanReplaceDraftSelection(in: snapshot.content, range: range, text: selection) else { return nil }
+        let replace = self.selectionReplacement(in: inputNode, expression: selection)
+        let isRussian = self.strings?.baseLanguageCode == "ru"
+
+        // Both the menu and the confirmation can outlive the original editor,
+        // selection, active account, or the chosen rule. Recheck at each step.
+        let whileCurrent: (UUID, @escaping () -> Void) -> Void = { [weak self, weak inputNode, weak controller] id, action in
+            guard let provider = self?.ayuDraftPlugin else { return }
+            let _ = (combineLatest(queue: .mainQueue(), context.sharedContext.activeAccountsWithInfo, provider(context))
+            |> take(1)
+            |> deliverOnMainQueue).startStandalone(next: { [weak self, weak inputNode, weak controller] active, choices in
+                guard let self, let controller, let inputNode, active.primary == context.account.id,
+                      self.context === context, choices.contains(where: { $0.id == id }),
+                      self.interfaceInteraction?.chatController() === controller,
+                      controller.navigationController?.topViewController === controller, self.view.window != nil,
+                      let state = self.presentationInterfaceState, state.chatLocation == location,
+                      state.interfaceState.editMessage == nil, state.editMessageState == nil,
+                      self.richTextInputNode === inputNode, inputNode.selectedRange == range else { return }
+                let current = self.inputTextState
+                guard current == snapshot,
+                      current.content.plainText.utf8.elementsEqual(snapshot.content.plainText.utf8),
+                      self.selectedArithmeticText(in: inputNode)?.utf8.elementsEqual(selection.utf8) == true else { return }
+                action()
+            })
+        }
+        let label = isRussian ? "Правило" : "Rule"
+        let multiple = self.ayuDraftChoices.count > 1
+        let actions: [UIMenuElement] = self.ayuDraftChoices.map { plugin in
+            let title = multiple ? plugin.name : label + " · " + plugin.name
+            return UIAction(title: title) { _ in
+                whileCurrent(plugin.id) {
+                    let output = plugin.transform(selection)
+                    let unchanged = isRussian ? "Текст без изменений." : "Text unchanged."
+                    let prompt = isRussian ? "Заменить выделение?" : "Replace selection?"
+                    let alert = UIAlertController(title: output == nil ? title : prompt + "\n" + plugin.name, message: output ?? unchanged, preferredStyle: .alert)
+                    if let output, !output.isEmpty {
+                        alert.addAction(UIAlertAction(title: isRussian ? "Заменить" : "Replace", style: .default, handler: { _ in
+                            whileCurrent(plugin.id) { replace(output) }
+                        }))
+                    }
+                    alert.addAction(UIAlertAction(title: isRussian ? "Отмена" : "Cancel", style: .cancel))
+                    context.sharedContext.mainWindow?.presentNative(alert)
+                }
+            }
+        }
+        if multiple { return UIMenu(title: label, children: actions) }
+        return actions.first
+    }
+
+    @available(iOS 13.0, *)
+    private func calculatorMenuAction(for inputNode: ChatRichTextInputNode) -> UIAction? {
+        guard let expression = self.selectedArithmeticText(in: inputNode) else { return nil }
+        let range = inputNode.selectedRange
+        let isRussian = self.strings?.baseLanguageCode == "ru"
+        let replace = self.selectionReplacement(in: inputNode, expression: expression)
+        if let result = ChatComposerCalculator.result(for: expression) {
+            let title = isRussian ? "Заменить на \(result)" : "Replace with \(result)"
+            return UIAction(title: title, image: UIImage(systemName: "equal")) { _ in replace(result) }
+        }
+        guard let conversion = ChatComposerCalculator.currencyConversion(for: expression) else { return nil }
+        let title = isRussian ? "Перевести в \(conversion.to)" : "Convert to \(conversion.to)"
+        return UIAction(title: title, image: UIImage(systemName: "equal")) { [weak self, weak inputNode] _ in
+            guard let context = self?.context else { return }
+            // Only request the Telegram rate table. Selected text stays in the composer.
+            let _ = (context.engine.payments.currencyRates()
+            |> deliverOnMainQueue).startStandalone(next: { [weak self, weak inputNode] rates in
+                guard let self, let inputNode, self.richTextInputNode === inputNode,
+                      inputNode.selectedRange == range, self.selectedArithmeticText(in: inputNode) == expression,
+                      self.view.window != nil else { return }
+                var byCode: [String: Double] = ["USD": 1.0]
+                for rate in rates ?? [] where rate.rate.isFinite && rate.rate > 0 {
+                    byCode[rate.currency.uppercased()] = rate.rate
+                }
+                let result = conversion.result(unitsPerUSD: byCode)
+                let unavailable = isRussian ? "Курс недоступен" : "Exchange rate unavailable"
+                let message = isRussian ? "По курсу Telegram. Данные могут храниться в кеше до 15 минут." : "Telegram rates may be cached for up to 15 minutes."
+                let alert = UIAlertController(title: result ?? unavailable, message: result == nil ? nil : message, preferredStyle: .alert)
+                if let result {
+                    alert.addAction(UIAlertAction(title: isRussian ? "Заменить" : "Replace", style: .default, handler: { _ in replace(result) }))
+                }
+                alert.addAction(UIAlertAction(title: isRussian ? "Закрыть" : "Close", style: .cancel))
+                context.sharedContext.mainWindow?.presentNative(alert)
+            })
+        }
     }
 
     @available(iOS 16.0, *)

@@ -50,6 +50,7 @@ final class ChatListV2ScreenShared {
 
     /// The root's folders (`ChatListControllerImpl.tabContainerData`); nil until the first update, and elsewhere.
     private(set) var folders: ChatListV2FolderState?
+    var ayuFolderOptions = AyuFolderOptions()
     private(set) var selectedFolder: ChatListV2FolderId = .all
     private var folderPageData: [ChatListV2FolderId: ChatListV2PageData] = [:]
     /// The current page's interaction host (the header model's state and toolbar follow it).
@@ -736,6 +737,11 @@ final class ChatListV2ScreenComponent: Component {
                 ownCompletion?()
                 return
             }
+            if let folders = component.shared.folders, folders.isLocked(id) {
+                (self.environment?.controller() as? ChatListV2Screen)?.displayFolderLimit()
+                ownCompletion?()
+                return
+            }
             if id == component.shared.selectedFolder {
                 self.scrollToTop()
                 ownCompletion?()
@@ -785,6 +791,9 @@ final class ChatListV2ScreenComponent: Component {
 
         private func finishSwitch(to id: ChatListV2FolderId) {
             guard let component = self.component, let (size, _) = self.layoutState else {
+                return
+            }
+            if let folders = component.shared.folders, folders.isLocked(id) {
                 return
             }
             let order = component.shared.folders?.order ?? [.all]
@@ -967,6 +976,7 @@ final class ChatListV2ScreenComponent: Component {
             } else {
                 isRoot = false
             }
+            let options = component.shared.ayuFolderOptions
             let directions = chatListV2PagerDirections(
                 folderCount: order.count,
                 storyPostingAvailable: (self.environment?.controller() as? ChatListV2Screen)?.isStoryPostingAvailable ?? false,
@@ -980,7 +990,9 @@ final class ChatListV2ScreenComponent: Component {
                 lastFolderSelected: order.last == component.shared.selectedFolder,
                 // Where this list is a tab and the tab bar takes swipes in this layout (compact, the horizontal bar), the
                 // outward swipes are the tab bar's; anywhere else as before, the story camera included.
-                leavesOutwardSwipesToTabs: (self.environment?.controller()?.parent as? TabBarController)?.takesSwipesBetweenTabs ?? false
+                leavesOutwardSwipesToTabs: !options.disableTabSwipes && (self.environment?.controller()?.parent as? TabBarController)?.takesSwipesBetweenTabs == true,
+                folderSwipesEnabled: !options.disableFolderSwipes,
+                storySwipesEnabled: !options.disableStorySwipe
             )
             return ChatListV2ScreenComponent.View.recognizerDirections(directions)
         }
@@ -1007,6 +1019,7 @@ final class ChatListV2ScreenComponent: Component {
         /// switch and a switch waiting for its rows do not hold it back, as on the old screen: the pager then leaves
         /// the outward swipes already, and a refusal here would leave them to the row under the finger.
         func tabBarSwipeAllowedDirections(at point: CGPoint) -> InteractiveTransitionGestureRecognizerDirections {
+            if self.component?.shared.ayuFolderOptions.disableTabSwipes == true { return [] }
             guard let component = self.component, let page = self.page, self.inlinePage == nil, self.activeSearch == nil else {
                 return []
             }
@@ -1023,7 +1036,7 @@ final class ChatListV2ScreenComponent: Component {
             // The pager's own drag: no new touch begins a swipe then.
             let isPagerMoving = self.isPagerDragging || !self.pagerFraction.isZero
             return ChatListV2ScreenComponent.View.recognizerDirections(chatListV2TabSwipeDirections(
-                folderCount: order.count,
+                folderCount: component.shared.ayuFolderOptions.disableFolderSwipes ? 1 : order.count,
                 isRoot: isRoot,
                 offset: page.listView.offset,
                 storiesInset: page.listView.storiesInset,
@@ -1062,7 +1075,7 @@ final class ChatListV2ScreenComponent: Component {
                 isCompact: self.environment?.metrics.widthClass == .compact,
                 firstFolderSelected: order.first == component.shared.selectedFolder,
                 allowsRightward: !recognizer.currentAllowedDirections.intersection(.right).isEmpty,
-                storyPostingAvailable: screen.isStoryPostingAvailable,
+                storyPostingAvailable: screen.isStoryPostingAvailable && !component.shared.ayuFolderOptions.disableStorySwipe,
                 hasActiveCall: component.context.sharedContext.callManager?.hasActiveCall ?? false
             )
             let hasLiveStream = canOpenStoryCamera && screen.chatListHeaderView()?.storyPeerListView()?.isLiveStreaming == true
@@ -1123,7 +1136,10 @@ final class ChatListV2ScreenComponent: Component {
                 }
                 var fraction = chatListV2PagerFraction(translation: translation, width: size.width, selectedIndex: selectedIndex, maxIndex: maxIndex, storyCamera: canOpenStoryCamera)
                 var transition: ComponentTransition = .immediate
-                if selectedIndex >= maxIndex && translation < 0.0, let limit = folders?.limit, selectedIndex >= Int(limit) - 1 {
+                if component.shared.ayuFolderOptions.disableFolderSwipes {
+                    fraction = 0.0
+                    self.pagerFractionOffset = 0.0
+                } else if selectedIndex >= maxIndex && translation < 0.0, maxIndex < order.count - 1 {
                     // Past a non-premium account's last folder: the premium limit screen instead.
                     fraction = 0.0
                     self.pagerFractionOffset = 0.0
@@ -1158,7 +1174,7 @@ final class ChatListV2ScreenComponent: Component {
                     }
                     return
                 }
-                let index = chatListV2PagerReleaseIndex(translation: translation, velocity: velocity, width: size.width, selectedIndex: selectedIndex, maxIndex: maxIndex)
+                let index = chatListV2PagerReleaseIndex(translation: translation, velocity: velocity, width: size.width, selectedIndex: selectedIndex, maxIndex: maxIndex, folderSwipesEnabled: !component.shared.ayuFolderOptions.disableFolderSwipes)
                 self.isPagerDragging = false
                 if index != selectedIndex, index < order.count {
                     let id = order[index]

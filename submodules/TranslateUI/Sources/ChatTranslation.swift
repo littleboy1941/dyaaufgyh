@@ -233,10 +233,41 @@ public func updateChatTranslationStateInteractively(engine: TelegramEngine, peer
 }
 
 
-@available(iOS 12.0, *)
-private let languageRecognizer = NLLanguageRecognizer()
+/// Telegram's entity offsets are UTF-16. Mask in place so overlapping ranges,
+/// emoji before an entity and a URL at the end of the sample keep valid offsets.
+func chatTranslationLanguageSample(_ text: String, entities: [MessageTextEntity]) -> String {
+    var units = Array(text.prefix(256).utf16)
+    for entity in entities {
+        switch entity.type {
+        case .Pre, .Code, .Url, .Email, .Mention, .Hashtag, .BotCommand:
+            let start = max(0, entity.range.lowerBound)
+            let end = min(units.count, entity.range.upperBound)
+            guard start < end else { continue }
+            for offset in start ..< end {
+                units[offset] = 32
+            }
+        default:
+            break
+        }
+    }
+    return String(decoding: units, as: UTF16.self).trimmingCharacters(in: .whitespacesAndNewlines)
+}
 
-public func translateMessageIds(context: AccountContext, messageIds: [EngineMessage.Id], fromLang: String?, toLang: String) -> Signal<Never, NoError> {
+public enum AyuChatTranslationRoute: Equatable {
+    case telegram
+    case device
+    case unavailable
+
+    public init(isPremium: Bool, autoTranslate: Bool, deviceAvailable: Bool, telegramAvailable: Bool) {
+        if telegramAvailable && (isPremium || autoTranslate) {
+            self = .telegram
+        } else {
+            self = deviceAvailable ? .device : .unavailable
+        }
+    }
+}
+
+public func translateMessageIds(context: AccountContext, messageIds: [EngineMessage.Id], fromLang: String?, toLang: String, onDeviceOnly: Bool = false) -> Signal<Never, NoError> {
     return context.account.postbox.transaction { transaction -> Signal<Never, NoError> in
         var messageIdsToTranslate: [EngineMessage.Id] = []
         var messageIdsSet = Set<EngineMessage.Id>()
@@ -289,6 +320,10 @@ public func translateMessageIds(context: AccountContext, messageIds: [EngineMess
             }
         }
         
+        if onDeviceOnly {
+            return context.engine.ayuTranslateOnDevice(messageIds: messageIdsToTranslate, fromLang: fromLang, toLang: toLang)
+        }
+        guard canTranslateChats(context: context) else { return .complete() }
         let translationConfiguration = TranslationConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
         var enableLocalIfPossible = false
         switch translationConfiguration.auto {
@@ -307,12 +342,50 @@ public func translateMessageIds(context: AccountContext, messageIds: [EngineMess
 }
 
 public func chatTranslationState(context: AccountContext, peerId: EnginePeer.Id, threadId: Int64?) -> Signal<ChatTranslationState?, NoError> {
+    return ayuChatTranslation(context: context, peerId: peerId, threadId: threadId)
+    |> map { $0?.state }
+    |> distinctUntilChanged
+}
+
+/// Keep the bar, pinned message, gallery and history on the same route without changing the saved peer choice.
+public struct AyuChatTranslation: Equatable {
+    public let state: ChatTranslationState
+    public let route: AyuChatTranslationRoute
+}
+
+public func ayuChatTranslation(context: AccountContext, peerId: EnginePeer.Id, threadId: Int64?, suggestPremium: Bool = false) -> Signal<AyuChatTranslation?, NoError> {
+    return context.engine.data.subscribe(
+        TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
+        TelegramEngine.EngineData.Item.Peer.AutoTranslateEnabled(id: peerId),
+        TelegramEngine.EngineData.Item.Peer.TranslationHidden(id: peerId),
+        TelegramEngine.EngineData.Item.Configuration.Ayu(),
+        TelegramEngine.EngineData.Item.Configuration.App()
+    )
+    |> map { peer, autoTranslate, hidden, settings, app in
+        let telegramAvailable = canTranslateChats(appConfiguration: app)
+        let route = AyuChatTranslationRoute(isPremium: peer?.isPremium == true, autoTranslate: autoTranslate, deviceAvailable: settings.ayuDeviceTranslationAvailable, telegramAvailable: telegramAvailable)
+        let visible = !hidden && (route != .unavailable || (telegramAvailable && suggestPremium))
+        return (route: route, autoTranslate: telegramAvailable && autoTranslate, visible: visible)
+    }
+    |> distinctUntilChanged(isEqual: { $0 == $1 })
+    |> mapToSignal { access -> Signal<AyuChatTranslation?, NoError> in
+        guard access.visible else { return .single(nil) }
+        return resolvedChatTranslationState(context: context, peerId: peerId, threadId: threadId, autoTranslateEnabled: access.autoTranslate, onDeviceOnly: access.route == .device)
+        |> map { state -> AyuChatTranslation? in
+            guard let state else { return nil }
+            return AyuChatTranslation(state: access.route == .unavailable ? state.withIsEnabled(false) : state, route: access.route)
+        }
+    }
+    |> distinctUntilChanged
+}
+
+private func resolvedChatTranslationState(context: AccountContext, peerId: EnginePeer.Id, threadId: Int64?, autoTranslateEnabled: Bool, onDeviceOnly: Bool) -> Signal<ChatTranslationState?, NoError> {
     let sharesPeerChoice = context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
     |> map { peer -> Bool in
         return chatTranslationSharesPeerChoice(peer: peer)
     }
     
-    return chatTranslationLocationState(context: context, peerId: peerId, threadId: threadId)
+    return chatTranslationLocationState(context: context, peerId: peerId, threadId: threadId, autoTranslateEnabled: autoTranslateEnabled, onDeviceOnly: onDeviceOnly)
     |> mapToSignal { state -> Signal<ChatTranslationState?, NoError> in
         guard let state else {
             return .single(nil)
@@ -332,12 +405,8 @@ public func chatTranslationState(context: AccountContext, peerId: EnginePeer.Id,
     |> distinctUntilChanged
 }
 
-private func chatTranslationLocationState(context: AccountContext, peerId: EnginePeer.Id, threadId: Int64?) -> Signal<ChatTranslationState?, NoError> {
+private func chatTranslationLocationState(context: AccountContext, peerId: EnginePeer.Id, threadId: Int64?, autoTranslateEnabled: Bool, onDeviceOnly: Bool) -> Signal<ChatTranslationState?, NoError> {
     if peerId.id == EnginePeer.Id.Id._internalFromInt64Value(777000) {
-        return .single(nil)
-    }
-    
-    guard canTranslateChats(context: context) else {
         return .single(nil)
     }
     
@@ -359,11 +428,8 @@ private func chatTranslationLocationState(context: AccountContext, peerId: Engin
             return lhs.translateChats == rhs.translateChats && lhs.ignoredLanguages == rhs.ignoredLanguages
         })
 
-        return combineLatest(
-            translationSettings,
-            context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.AutoTranslateEnabled(id: peerId))
-        )
-        |> mapToSignal { settings, autoTranslateEnabled in
+        return translationSettings
+        |> mapToSignal { settings -> Signal<ChatTranslationState?, NoError> in
             if !settings.translateChats && !autoTranslateEnabled {
                 return .single(nil)
             }
@@ -381,7 +447,8 @@ private func chatTranslationLocationState(context: AccountContext, peerId: Engin
             return cachedChatTranslationState(engine: context.engine, peerId: peerId, threadId: threadId)
             |> mapToSignal { cached in
                 let currentTime = Int32(CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970)
-                if let cached, let timestamp = cached.timestamp, cached.baseLang == baseLang && currentTime - timestamp < 60 * 60 {
+                if let cached, let timestamp = cached.timestamp, cached.baseLang == baseLang && currentTime - timestamp < 60 * 60,
+                   !onDeviceOnly || !cached.fromLang.isEmpty {
                     if !dontTranslateLanguages.contains(cached.fromLang) {
                         return .single(cached)
                     } else {
@@ -392,9 +459,8 @@ private func chatTranslationLocationState(context: AccountContext, peerId: Engin
                     |> then(
                         context.account.viewTracker.aroundMessageHistoryViewForLocation(.peer(peerId: peerId, threadId: threadId), index: .upperBound, anchorIndex: .upperBound, count: 32, fixedCombinedReadStates: nil)
                         |> filter { messageHistoryView -> Bool in
-                            return messageHistoryView.0.entries.count > 1
+                            return onDeviceOnly ? !messageHistoryView.0.entries.isEmpty : messageHistoryView.0.entries.count > 1
                         }
-                        |> take(1)
                         |> map { messageHistoryView, _, _ -> ChatTranslationState? in
                             let messages = messageHistoryView.entries.map(\.message)
                             
@@ -403,40 +469,27 @@ private func chatTranslationLocationState(context: AccountContext, peerId: Engin
                             }
                             var fromLangs: [String: Int] = [:]
                             var count = 0
+                            let languageRecognizer = NLLanguageRecognizer()
                             for message in messages {
-                                if message.effectivelyIncoming(context.account.peerId), message.text.count >= 10 {
+                                guard message.effectivelyIncoming(context.account.peerId) else { continue }
+                                let sample: String
+                                if onDeviceOnly {
+                                    guard let eligible = EngineMessage(message).ayuDeviceTranslationLanguageSample(accountPeerId: context.account.peerId) else { continue }
+                                    sample = eligible
+                                } else {
+                                    sample = message.text
+                                }
+                                if sample.count >= 10 {
                                     if let summaryAttribute = message.attributes.first(where: { $0 is SummarizationMessageAttribute }) as? SummarizationMessageAttribute, !summaryAttribute.fromLang.isEmpty {
                                         let fromLang = normalizeTranslationLanguage(summaryAttribute.fromLang)
                                         if supportedTranslationLanguages.contains(fromLang) {
-                                            fromLangs[fromLang] = (fromLangs[fromLang] ?? 0) + message.text.count
+                                            fromLangs[fromLang] = (fromLangs[fromLang] ?? 0) + sample.count
                                             count += 1
                                         }
                                     } else {
-                                        var text = String(message.text.prefix(256))
-                                        if var entities = message.textEntitiesAttribute?.entities.filter({ entity in
-                                            switch entity.type {
-                                            case .Pre, .Code, .Url, .Email, .Mention, .Hashtag, .BotCommand:
-                                                return true
-                                            default:
-                                                return false
-                                            }
-                                        }) {
-                                            entities = entities.sorted(by: { $0.range.lowerBound > $1.range.lowerBound })
-                                            var ranges: [Range<String.Index>] = []
-                                            for entity in entities {
-                                                if entity.range.lowerBound > text.count || entity.range.upperBound > text.count {
-                                                    continue
-                                                }
-                                                ranges.append(text.index(text.startIndex, offsetBy: entity.range.lowerBound) ..< text.index(text.startIndex, offsetBy: entity.range.upperBound))
-                                            }
-                                            for range in ranges {
-                                                if range.upperBound < text.endIndex {
-                                                    text.removeSubrange(range)
-                                                }
-                                            }
-                                        }
-                                        
-                                        if message.text.count < 10 {
+                                        let entities = sample == message.text ? (message.textEntitiesAttribute?.entities ?? []) : []
+                                        let text = chatTranslationLanguageSample(sample, entities: entities)
+                                        if text.count < 10 {
                                             continue
                                         }
                                         
@@ -448,10 +501,9 @@ private func chatTranslationLocationState(context: AccountContext, peerId: Engin
                                         if let language = filteredLanguages.first {
                                             let fromLang = normalizeTranslationLanguage(language.key.rawValue)
                                             if loggingEnabled && !["en", "ru"].contains(fromLang) && !dontTranslateLanguages.contains(fromLang) {
-                                                Logger.shared.log("ChatTranslation", "\(text)")
                                                 Logger.shared.log("ChatTranslation", "Recognized as: \(fromLang), other hypotheses: \(hypotheses.map { $0.key.rawValue }.joined(separator: ",")) ")
                                             }
-                                            fromLangs[fromLang] = (fromLangs[fromLang] ?? 0) + message.text.count
+                                            fromLangs[fromLang] = (fromLangs[fromLang] ?? 0) + sample.count
                                             count += 1
                                         }
                                     }
@@ -472,6 +524,11 @@ private func chatTranslationLocationState(context: AccountContext, peerId: Engin
                                 }
                             }
                             let fromLang = mostFrequent?.0 ?? ""
+                            // Keep observing a chat without a usable sample. A poll or
+                            // transcription may arrive later, before the cache expires.
+                            if onDeviceOnly && fromLang.isEmpty {
+                                return nil
+                            }
                             if loggingEnabled {
                                 Logger.shared.log("ChatTranslation", "Ended with: \(fromLang)")
                             }
@@ -485,15 +542,20 @@ private func chatTranslationLocationState(context: AccountContext, peerId: Engin
                                 isEnabled = false
                             }
                             
-                            let state = ChatTranslationState(
+                            return ChatTranslationState(
                                 baseLang: baseLang,
                                 fromLang: fromLang,
                                 timestamp: currentTime,
                                 toLang: cached?.toLang,
                                 isEnabled: isEnabled
                             )
+                        }
+                        |> filter { $0 != nil }
+                        |> take(1)
+                        |> map { state -> ChatTranslationState? in
+                            guard let state else { return nil }
                             let _ = updateChatTranslationState(engine: context.engine, peerId: peerId, threadId: threadId, state: state).start()
-                            if !dontTranslateLanguages.contains(fromLang) {
+                            if !dontTranslateLanguages.contains(state.fromLang) {
                                 return state
                             } else {
                                 return nil

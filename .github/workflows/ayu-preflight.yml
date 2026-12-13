@@ -1,0 +1,85 @@
+name: Goldagram preflight
+on:
+  push:
+    branches: [goldagram/preflight-13.5]
+permissions:
+  contents: read
+
+jobs:
+  swift:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check Swift syntax and module boundaries
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
+          sudo xcode-select -s /Applications/Xcode_$version.app/Contents/Developer
+          xcodebuild -version
+          git fetch --no-tags --depth=1 --filter=blob:none origin 49422a445247dca14c16bf96035456be6d6c5773
+          python3 - <<'PY'
+          import subprocess
+          # Parse exactly the files changed from the camera release, even on a retry.
+          paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", "--diff-filter=AM", "49422a445247dca14c16bf96035456be6d6c5773", "HEAD", "--", "*.swift"]).decode().strip("\0").split("\0")
+          assert len(paths) > 200
+          print("Swift sources:", len(paths), flush=True)
+          subprocess.run(["xcrun", "swiftc", "-frontend", "-parse", *paths], check=True)
+          PY
+          python3 build-system/Make/PostboxImportCheck.py
+      - name: Run Swift filters and check ICU for iPhone
+        if: always() && !cancelled()
+        run: bash tools/ayu-preflight/filters.sh
+      - name: Import and export Android Room fixtures
+        if: always() && !cancelled()
+        run: bash tools/ayu-preflight/archive/run.sh
+      - name: Typecheck iPhone modules and run isolated XCTest suites
+        if: always() && !cancelled()
+        run: bash tools/ayu-preflight/isolated.sh
+
+  ios:
+    if: contains(github.event.head_commit.message, '[modules]')
+    runs-on: xcode-27
+    timeout-minutes: 230
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Select Xcode and prepare simulator
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
+          sudo xcode-select -s /Applications/Xcode_$version.app/Contents/Developer
+          xcodebuild -version
+          if ! xcrun metal -v >/dev/null 2>&1; then xcodebuild -downloadComponent MetalToolchain; fi
+          xcrun metal -v
+          xcrun simctl list runtimes
+          df -h /
+      - uses: actions/cache/restore@v4
+        with:
+          path: /Users/Shared/goldagram-sim-cache
+          key: goldagram-preflight-sim-${{ runner.arch }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}
+          restore-keys: |
+            goldagram-preflight-sim-${{ runner.arch }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-
+      - name: Compile TelegramUI, TelegramCore and run simulator tests
+        id: modules
+        timeout-minutes: 205
+        run: bash tools/ayu-preflight/modules.sh
+      - name: Measure cache
+        if: always() && !cancelled()
+        id: size
+        run: |
+          df -h /
+          dir=/Users/Shared/goldagram-sim-cache
+          if [[ -d "$dir" ]]; then
+            mb=$(du -sm "$dir" | cut -f1)
+            echo "Cache size $mb MB"
+            if (( mb > 20 && mb < 5500 )); then echo 'save=true' >> "$GITHUB_OUTPUT"; fi
+          fi
+      - uses: actions/cache/save@v4
+        if: always() && !cancelled() && steps.size.outputs.save == 'true'
+        with:
+          path: /Users/Shared/goldagram-sim-cache
+          key: goldagram-preflight-sim-${{ runner.arch }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}

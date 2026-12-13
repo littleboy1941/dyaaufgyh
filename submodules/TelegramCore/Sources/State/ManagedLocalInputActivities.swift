@@ -175,6 +175,17 @@ private func requestActivity(postbox: Postbox, network: Network, accountPeerId: 
                 }
             }
             
+            // Both ordinary chats and encrypted chats can publish typing.
+            // Keep cancellation and voice-chat signalling independent.
+            switch activity {
+            case nil, .speakingInGroupCall?:
+                break
+            default:
+                if let settings = transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self),
+                   settings.ghostSuppressesTyping(in: peerId) {
+                    return .complete()
+                }
+            }
             if let inputPeer = apiInputPeer(peer) {
                 var flags: Int32 = 0
                 let topMessageId = threadId.flatMap { Int32(clamping: $0) }

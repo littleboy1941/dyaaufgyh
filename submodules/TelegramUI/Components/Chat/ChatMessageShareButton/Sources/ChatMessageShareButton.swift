@@ -12,6 +12,29 @@ import ContextUI
 import HierarchyTrackingLayer
 import StaticGlassBackground
 
+/// The same side control also navigates, opens comments, or displays ad actions.
+/// Only remove it from layout when its action is the share menu.
+public func ayuIsMessageShareAction(chatLocation: ChatLocation, subject: ChatControllerSubject?, message: EngineMessage, accountPeerId: EnginePeer.Id, allowsComments: Bool = true) -> Bool {
+    if message.adAttribute != nil || message.id.peerId.isRepliesOrSavedMessages(accountPeerId: accountPeerId) {
+        return false
+    }
+    if case .pinnedMessages = subject {
+        return false
+    }
+    if case let .customChatContents(contents) = subject, case .hashTagSearch = contents.kind {
+        return false
+    }
+    if let channel = message.peers[message.id.peerId] as? TelegramChannel {
+        if channel.isMonoForum, case .peer = chatLocation {
+            return false
+        }
+        if allowsComments, case .broadcast = channel.info, message.attributes.contains(where: { $0 is ReplyThreadMessageAttribute }) {
+            return false
+        }
+    }
+    return true
+}
+
 public class ChatMessageShareButton: ASDisplayNode {
     private let referenceNode: ContextReferenceContentNode
     private let containerNode: ContextControllerSourceNode

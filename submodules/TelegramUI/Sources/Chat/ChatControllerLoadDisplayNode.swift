@@ -1209,17 +1209,8 @@ extension ChatControllerImpl {
                 self.updateChatPresentationInterfaceState(animated: true, interactive: true, { current in
                     var updatedState = current
                     if let data = current.search {
-                        let messageIndices = results.messages.map({ $0.index }).sorted()
-                        var currentIndex = messageIndices.last
-                        if let previousResultId = data.resultsState?.currentId {
-                            for index in messageIndices {
-                                if index.id >= previousResultId {
-                                    currentIndex = index
-                                break
-                                }
-                            }
-                        }
-                        updatedState = updatedState.updatedSearch(data.withUpdatedResultsState(ChatSearchResultsState(messageIndices: messageIndices, currentId: currentIndex?.id, state: state, totalCount: results.totalCount, completed: results.completed)))
+                        let page = ChatSearchResultsState(result: results, state: state, selectedId: data.resultsState?.currentId)
+                        updatedState = updatedState.updatedSearch(data.withUpdatedResultsState(page))
                     }
                     if isEmpty {
                         updatedState = updatedState.updatedDisplayHistoryFilterAsList(true)
@@ -2175,7 +2166,7 @@ extension ChatControllerImpl {
                     if let value = value as? ChatTextInputTextCustomEmojiAttribute {
                         if let file = value.file {
                             inlineStickers[file.fileId] = file
-                            if file.isPremiumEmoji && !strongSelf.presentationInterfaceState.isPremium && strongSelf.chatLocation.peerId != strongSelf.context.account.peerId {
+                            if file.isPremiumEmoji && !strongSelf.presentationInterfaceState.isPremium && !strongSelf.context.ayuLocalEmojiEnabled(in: strongSelf.chatLocation.peerId) && strongSelf.chatLocation.peerId != strongSelf.context.account.peerId {
                                 if firstLockedPremiumEmoji == nil {
                                     firstLockedPremiumEmoji = file
                                 }
@@ -2312,7 +2303,15 @@ extension ChatControllerImpl {
                 strongSelf.searchResultsController = nil
             }
         }, openSearchResults: { [weak self] in
-            if let strongSelf = self, let searchData = strongSelf.presentationInterfaceState.search, let _ = searchData.resultsState {
+            if let strongSelf = self, let searchData = strongSelf.presentationInterfaceState.search, let searchResults = searchData.resultsState {
+                if searchResults.state == nil, !searchResults.archiveHits.isEmpty {
+                    strongSelf.chatDisplayNode.dismissInput()
+                    strongSelf.updateChatPresentationInterfaceState(animated: true, interactive: true, { state in
+                        return state.updatedDisplayHistoryFilterAsList(true)
+                    })
+                    return
+                }
+                let query = searchData.query
                 if let controller = strongSelf.searchResultsController {
                     strongSelf.chatDisplayNode.dismissInput()
                     if case let .inline(navigationController) = strongSelf.presentationInterfaceState.mode {
@@ -2324,35 +2323,35 @@ extension ChatControllerImpl {
                     let _ = (strongSelf.searchResult.get()
                     |> take(1)
                     |> deliverOnMainQueue).startStandalone(next: { [weak self] searchResult in
-                        if let strongSelf = self, let (searchResult, searchState, searchLocation) = searchResult {
-                            let controller = ChatSearchResultsController(context: strongSelf.context, updatedPresentationData: strongSelf.updatedPresentationData, location: searchLocation, searchQuery: searchData.query, searchResult: searchResult, searchState: searchState, navigateToMessageIndex: { index in
-                                guard let strongSelf = self else {
+                        if let strongSelf = self, let (searchResult, searchState, searchLocation) = searchResult,
+                           strongSelf.presentationInterfaceState.search?.query == query,
+                           strongSelf.presentationInterfaceState.search?.resultsState?.state == searchState {
+                            let archiveScope = ChatSearchState(query: query, location: searchLocation, loadMoreState: nil)
+                            let controller = ChatSearchResultsController(context: strongSelf.context, updatedPresentationData: strongSelf.updatedPresentationData, location: searchLocation, chatLocation: strongSelf.chatLocation, archiveIndex: strongSelf.ayuArchiveSearchScope == archiveScope ? strongSelf.ayuArchiveSearchIndex : nil, searchQuery: query, searchResult: searchResult, searchState: searchState, navigateToMessageId: { messageId in
+                                guard let strongSelf = self, strongSelf.presentationInterfaceState.search?.query == query,
+                                      strongSelf.searchState == nil || strongSelf.searchState?.location == searchLocation,
+                                      let index = strongSelf.presentationInterfaceState.search?.resultsState?.navigationIndex(for: messageId) else {
                                     return
                                 }
                                 strongSelf.interfaceInteraction?.navigateMessageSearch(.index(index))
-                            }, resultsUpdated: { results, state in
-                                guard let strongSelf = self else {
+                            }, resultsUpdated: { cursor, results, state in
+                                guard let strongSelf = self, strongSelf.presentationInterfaceState.search?.query == query,
+                                      strongSelf.searchState == nil || strongSelf.searchState?.location == searchLocation,
+                                      strongSelf.presentationInterfaceState.search?.resultsState?.state == cursor else {
                                     return
                                 }
                                 let updatedValue: (SearchMessagesResult, SearchMessagesState, SearchMessagesLocation)? = (results, state, searchLocation)
-                                strongSelf.searchResult.set(.single(updatedValue))
                                 strongSelf.updateChatPresentationInterfaceState(animated: true, interactive: true, { current in
                                     if let data = current.search {
-                                        let messageIndices = results.messages.map({ $0.index }).sorted()
-                                        var currentIndex = messageIndices.last
-                                        if let previousResultId = data.resultsState?.currentId {
-                                            for index in messageIndices {
-                                                if index.id >= previousResultId {
-                                                    currentIndex = index
-                                                    break
-                                                }
-                                            }
-                                        }
-                                        return current.updatedSearch(data.withUpdatedResultsState(ChatSearchResultsState(messageIndices: messageIndices, currentId: currentIndex?.id, state: state, totalCount: results.totalCount, completed: results.completed)))
+                                        let page = ChatSearchResultsState(result: results, state: state, selectedId: data.resultsState?.currentId, archiveHits: strongSelf.ayuArchiveSearchHits)
+                                        return current.updatedSearch(data.withUpdatedResultsState(page))
                                     } else {
                                         return current
                                     }
                                 })
+                                strongSelf.searchResultsCount.set(results.totalCount)
+                                strongSelf.searchResult.set(.single(updatedValue))
+                                strongSelf.updateItemNodesSearchTextHighlightStates()
                             })
                             strongSelf.chatDisplayNode.dismissInput()
                             if case let .inline(navigationController) = strongSelf.presentationInterfaceState.mode {
@@ -2370,7 +2369,7 @@ extension ChatControllerImpl {
                 var navigateIndex: EngineMessage.Index?
                 strongSelf.updateChatPresentationInterfaceState(animated: true, interactive: true, { current in
                     if let data = current.search, let resultsState = data.resultsState {
-                        if let currentId = resultsState.currentId, let index = resultsState.messageIndices.firstIndex(where: { $0.id == currentId }) {
+                        if let currentId = resultsState.currentId, let index = resultsState.navigationIndex(for: currentId) {
                             var updatedIndex: Int?
                             switch action {
                                 case .earlier:
@@ -2388,7 +2387,7 @@ extension ChatControllerImpl {
                             }
                             if let updatedIndex = updatedIndex {
                                 navigateIndex = resultsState.messageIndices[updatedIndex]
-                                return current.updatedSearch(data.withUpdatedResultsState(ChatSearchResultsState(messageIndices: resultsState.messageIndices, currentId: resultsState.messageIndices[updatedIndex].id, state: resultsState.state, totalCount: resultsState.totalCount, completed: resultsState.completed)))
+                                return current.updatedSearch(data.withUpdatedResultsState(resultsState.withUpdatedCurrentId(resultsState.messageIndices[updatedIndex].id)))
                             }
                         }
                     }
@@ -2408,15 +2407,15 @@ extension ChatControllerImpl {
             if let strongSelf = self {
                 strongSelf.updateChatPresentationInterfaceState(animated: true, interactive: true, { state in
                     if value {
-                        return state.updatedSearch(ChatSearchData(query: "", domain: .members, domainSuggestionContext: .none, resultsState: nil))
+                        return state.updatedSearch(ChatSearchData(domain: .members, mediaFilter: state.search?.mediaFilter))
                     } else if let search = state.search {
                         switch search.domain {
                         case .everything, .tag:
                             return state
                         case .members:
-                            return state.updatedSearch(ChatSearchData(query: "", domain: .everything, domainSuggestionContext: .none, resultsState: nil))
+                            return state.updatedSearch(ChatSearchData(mediaFilter: search.mediaFilter))
                         case .member:
-                            return state.updatedSearch(ChatSearchData(query: "", domain: .members, domainSuggestionContext: .none, resultsState: nil))
+                            return state.updatedSearch(ChatSearchData(domain: .members, mediaFilter: search.mediaFilter))
                         }
                     } else {
                         return state
@@ -5146,8 +5145,57 @@ extension ChatControllerImpl {
                 }
                 
                 if let activitySpace = activitySpace, let peerId = peerId {
+                    let inputActivities = self.context.account.peerInputActivities(peerId: activitySpace)
+                    let displayedInputActivities: Signal<[(EnginePeer.Id, PeerInputActivity)], NoError>
+                    if case .peer = self.chatLocation, peerId.namespace == Namespaces.Peer.CloudGroup || peerId.namespace == Namespaces.Peer.CloudChannel {
+                        let hideBlockedTyping = engine.data.subscribe(
+                            TelegramEngine.EngineData.Item.Configuration.Ayu(),
+                            TelegramEngine.EngineData.Item.Peer.Peer(id: peerId)
+                        )
+                        |> map { settings, peer -> Bool in
+                            guard settings.hideMessagesFromBlockedUsers else {
+                                return false
+                            }
+                            switch peer {
+                            case .legacyGroup?: return true
+                            case let .channel(channel)?:
+                                if case .group = channel.info {
+                                    return true
+                                }
+                                return false
+                            default: return false
+                            }
+                        }
+                        |> distinctUntilChanged
+                        displayedInputActivities = combineLatest(inputActivities, hideBlockedTyping)
+                        |> mapToSignal { activities, hideBlocked -> Signal<[(EnginePeer.Id, PeerInputActivity)], NoError> in
+                            guard hideBlocked else {
+                                return .single(activities)
+                            }
+                            let typingPeers = Set(activities.compactMap { id, activity -> EnginePeer.Id? in
+                                if id.namespace == Namespaces.Peer.CloudUser, case .typingText = activity {
+                                    return id
+                                }
+                                return nil
+                            })
+                            guard !typingPeers.isEmpty else {
+                                return .single(activities)
+                            }
+                            return engine.data.subscribe(EngineDataMap(typingPeers.map(TelegramEngine.EngineData.Item.Peer.IsBlocked.init(id:))))
+                            |> map { blocked in
+                                return activities.filter { id, activity in
+                                    if case .typingText = activity, blocked[id]?.knownValue == true {
+                                        return false
+                                    }
+                                    return true
+                                }
+                            }
+                        }
+                    } else {
+                        displayedInputActivities = inputActivities
+                    }
                     self.peerInputActivitiesDisposable?.dispose()
-                    self.peerInputActivitiesDisposable = (self.context.account.peerInputActivities(peerId: activitySpace)
+                    self.peerInputActivitiesDisposable = (displayedInputActivities
                     |> mapToSignal { activities -> Signal<[(EnginePeer, PeerInputActivity)], NoError> in
                         var foundAllPeers = true
                         var cachedResult: [(EnginePeer, PeerInputActivity)] = []
@@ -5680,9 +5728,14 @@ extension ChatControllerImpl {
             guard let self else {
                 return
             }
-            if self.presentationInterfaceState.search != nil && self.presentationInterfaceState.historyFilter != nil {
+            let dismissSearch = self.presentationInterfaceState.search != nil && self.presentationInterfaceState.historyFilter != nil
+            let dismissKeyboard = self.context.ayuChatInputOptions.hideKeyboardOnScroll && self.presentationInterfaceState.search == nil && self.presentationInterfaceState.inputMode == .text
+            if dismissSearch || dismissKeyboard {
                 self.chatDisplayNode.historyNode.addAfterTransactionsCompleted { [weak self] in
                     guard let self else {
+                        return
+                    }
+                    if dismissKeyboard && (self.presentationInterfaceState.search != nil || self.presentationInterfaceState.inputMode != .text) {
                         return
                     }
                     
