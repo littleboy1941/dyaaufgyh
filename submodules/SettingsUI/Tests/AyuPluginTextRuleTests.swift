@@ -605,7 +605,8 @@ final class AyuPluginTextRuleTests: XCTestCase {
         let cases: [(String, AyuPluginTextRule.Issue)] = [
             (nine, .operationLimit(13)),
             (unsupported.replacingOccurrences(of: "\n", with: "\r\n"), .assignment(14)),
-            (command.replacingOccurrences(of: "[6:]", with: "[6:] + params.message"), .syntax(11)),
+            (command.replacingOccurrences(of: "[6:]", with: "[6:] + params.message"), .assignment(11)),
+            (command.replacingOccurrences(of: "[6:]", with: "[6:] * 2"), .syntax(11)),
             (command.replacingOccurrences(of: "lstrip()", with: "lstrip()\n            other()"), .unexpected(12)),
             (command.components(separatedBy: "\n").dropLast().joined(separator: "\n"), .incomplete)
         ]

@@ -82,7 +82,9 @@ final class AyuPluginJavaStringTests: XCTestCase {
         XCTAssertEqual(rule.draftReplacement("  Пример 🦊\n"), "Пример 🦊!")
         XCTAssertEqual(rule.preview(String(repeating: "я", count: 2048)), .tooLong)
         let replace = source.replacingOccurrences(of: ".concat(\"!\")", with: ".replace(String(\"a\"), String(\"я\"))")
-        XCTAssertEqual(try XCTUnwrap(read(replace)).draftReplacement(" aab "), "яяб")
+        let replacing = try XCTUnwrap(read(replace))
+        XCTAssertEqual(replacing.draftReplacement(" aab "), "яяb")
+        XCTAssertEqual(replacing.draftReplacement(" aaб "), "яяб")
         for (old, new) in [
             ("from java.lang import String", ""),
             ("from java.lang import String", "from java.lang import String, System"),

@@ -18,3 +18,38 @@ xcrun --sdk macosx clang "${flags[@]}" -c "$source_file" -o "$dir/AyuRegex.o"
 xcrun --sdk macosx swiftc -I "$dir" "$dir/AyuRegex.o" -licucore \
   -warnings-as-errors "${files[@]}" -o "$dir/filter-check"
 "$dir/filter-check"
+
+# Run the same XCTest methods as the app targets for model-only behavior.
+pkg="$dir/filter-tests"
+mkdir -p "$pkg"/{Sources/{AyuRegex/include,TelegramCore,SettingsUI},Tests/FilterTests}
+cp "$source_file" "$pkg/Sources/AyuRegex/"
+cp "$dir/AyuRegex.h" "$pkg/Sources/AyuRegex/include/"
+cp "${files[0]}" "${files[1]}" "$pkg/Sources/TelegramCore/"
+cp submodules/TelegramCore/Tests/AyuAndroidFilterImportTests.swift \
+   submodules/SettingsUI/Tests/AyuFilterBatchTests.swift "$pkg/Tests/FilterTests/"
+# The one method that stores a PreferencesEntry needs the simulator's Postbox.
+python3 - "$pkg" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+switch = Path("submodules/TelegramCore/Tests/AyuMessageFilterSwitchTests.swift").read_text()
+a = switch.index("    func testPausedSettingsKeepHiddenSenderIdsInPostbox")
+b = switch.index("    func testOlderSettings", a)
+assert switch[a:b].count("func test") == 1
+(root/"Tests/FilterTests/AyuMessageFilterSwitchTests.swift").write_text(
+    (switch[:a]+switch[b:]).replace("import Postbox\n",""))
+batch = Path("submodules/SettingsUI/Sources/AyuFilterBatch.swift").read_text()
+body = batch[batch.index("enum AyuFilterBatch {"):batch.index("private func ayuFilterCleanupPreview")]
+(root/"Sources/SettingsUI/Batch.swift").write_text("import Foundation\nimport TelegramCore\n"+body)
+PY
+cat > "$pkg/Package.swift" <<'EOF'
+// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "FilterTests", platforms: [.macOS(.v12)], targets: [
+    .target(name: "AyuRegex", linkerSettings: [.linkedLibrary("icucore")]),
+    .target(name: "TelegramCore", dependencies: ["AyuRegex"]),
+    .target(name: "SettingsUI", dependencies: ["TelegramCore"]),
+    .testTarget(name: "FilterTests", dependencies: ["TelegramCore", "SettingsUI"])
+])
+EOF
+xcrun --sdk macosx swift test --package-path "$pkg" --jobs 3

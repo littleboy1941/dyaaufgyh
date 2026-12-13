@@ -559,7 +559,6 @@ struct AyuPluginTextRule: Codable {
                 index += 1
             }
             guard !operations.isEmpty else { unexpected(); return nil }
-            guard usedJava == javaString else { return nil }
             self.operations = operations
             if resultObject {
                 guard take(body, "result.strategy=HookStrategy.MODIFY", "result.strategy=HookStrategy.MODIFY_FINAL"),
@@ -568,6 +567,8 @@ struct AyuPluginTextRule: Codable {
                 guard take(body, "return HookResult(strategy=HookStrategy.MODIFY,params=params)",
                            "return HookResult(strategy=HookStrategy.MODIFY_FINAL,params=params)") else { unexpected(); return nil }
             }
+            // Report an unexpected statement before checking for an unused import.
+            guard usedJava == javaString else { return nil }
         }
         if resultObject {
             guard take(8, "return result") else { unexpected(); return nil }

@@ -1,6 +1,13 @@
 import Foundation
 
 enum ChatComposerCalculator {
+    private static let currencyCodes: Set<String> = {
+        if #available(iOS 16, macOS 13, *) {
+            return Set(Locale.commonISOCurrencyCodes)
+        }
+        return Set(Locale.isoCurrencyCodes)
+    }()
+
     // Accept a signed number, a source unit, «в» or «to», and a destination unit.
     private static let conversionPattern = try? NSRegularExpression(
         pattern: #"\A\h*([-+−]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+))\h*([\p{L}°]+)\h+(?:в|to)\h+([\p{L}°]+)\h*\z"#,
@@ -44,7 +51,7 @@ enum ChatComposerCalculator {
         let source = code(expression[from])
         let target = code(expression[to])
         let text = expression[number]
-        guard source != target, Locale.commonISOCurrencyCodes.contains(source), Locale.commonISOCurrencyCodes.contains(target),
+        guard source != target, self.currencyCodes.contains(source), self.currencyCodes.contains(target),
               let amount = Double(text.replacingOccurrences(of: ",", with: ".").replacingOccurrences(of: "−", with: "-")),
               amount.isFinite else { return nil }
         return CurrencyConversion(amount: amount, from: source, to: target, comma: text.contains(","))
