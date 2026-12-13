@@ -524,6 +524,9 @@ final class AyuAutomaticChatReadTests: StateSyncTestCase {
         self.fixture.seedChannel(channel, state: ChannelState(pts: 50, invalidatedPts: nil, synchronizedUntilMessageId: nil))
         self.fixture.seedChat(peerId: forum)
         self.fixture.storeMessage(peerId: forum, id: 1, timestamp: self.baseDate, authorId: nil, text: "First")
+        // The parent and General have separate read states. Without a parent
+        // snapshot Postbox queues .Validate for the first incoming message.
+        self.fixture.seedReadState(peerId: forum, maxIncomingReadId: 1, maxOutgoingReadId: 0, maxKnownId: 1, count: 0)
         self.fixture.transaction { transaction -> Void in
             transaction.removeHole(peerId: forum, threadId: 1, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... (Int32.max - 1))
             let topic = MessageHistoryThreadData(creationDate: 1, isOwnedByMe: false, author: StateSyncFixture.accountPeerId,
@@ -541,8 +544,10 @@ final class AyuAutomaticChatReadTests: StateSyncTestCase {
         self.setGhostMode(true)
         let installed = _internal_installInteractiveReadMessagesAction(postbox: self.fixture.postbox, stateManager: self.stateManager, accountPeerId: StateSyncFixture.accountPeerId, peerId: forum, threadId: 1)
         defer { installed.dispose() }
+        XCTAssertNil(self.pendingRead(forum))
         self.fixture.storeMessage(peerId: forum, id: 2, timestamp: self.baseDate + 1, authorId: nil, text: "Hidden")
         XCTAssertEqual(readMarker(), 1)
+        XCTAssertEqual(self.readState(forum)?.count, 1)
         XCTAssertNil(self.pendingRead(forum))
         self.setGhostMode(true, exceptions: [forum])
         self.fixture.storeMessage(peerId: forum, id: 3, timestamp: self.baseDate + 2, authorId: nil, text: "Visible")

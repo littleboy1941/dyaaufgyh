@@ -353,24 +353,33 @@ public struct AyuChatTranslation: Equatable {
     public let route: AyuChatTranslationRoute
 }
 
+private struct AyuChatTranslationAccess: Equatable {
+    let route: AyuChatTranslationRoute
+    let autoTranslate: Bool
+    let visible: Bool
+}
+
 public func ayuChatTranslation(context: AccountContext, peerId: EnginePeer.Id, threadId: Int64?, suggestPremium: Bool = false) -> Signal<AyuChatTranslation?, NoError> {
-    return context.engine.data.subscribe(
+    let inputs = context.engine.data.subscribe(
         TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
         TelegramEngine.EngineData.Item.Peer.AutoTranslateEnabled(id: peerId),
         TelegramEngine.EngineData.Item.Peer.TranslationHidden(id: peerId),
         TelegramEngine.EngineData.Item.Configuration.Ayu(),
         TelegramEngine.EngineData.Item.Configuration.App()
     )
-    |> map { peer, autoTranslate, hidden, settings, app in
+    let permissions: Signal<AyuChatTranslationAccess, NoError> = inputs
+    |> map { peer, autoTranslate, hidden, settings, app -> AyuChatTranslationAccess in
         let telegramAvailable = canTranslateChats(appConfiguration: app)
         let route = AyuChatTranslationRoute(isPremium: peer?.isPremium == true, autoTranslate: autoTranslate, deviceAvailable: settings.ayuDeviceTranslationAvailable, telegramAvailable: telegramAvailable)
         let visible = !hidden && (route != .unavailable || (telegramAvailable && suggestPremium))
-        return (route: route, autoTranslate: telegramAvailable && autoTranslate, visible: visible)
+        return AyuChatTranslationAccess(route: route, autoTranslate: telegramAvailable && autoTranslate, visible: visible)
     }
-    |> distinctUntilChanged(isEqual: { $0 == $1 })
-    |> mapToSignal { access -> Signal<AyuChatTranslation?, NoError> in
+    return permissions
+    |> distinctUntilChanged
+    |> mapToSignal { (access: AyuChatTranslationAccess) -> Signal<AyuChatTranslation?, NoError> in
         guard access.visible else { return .single(nil) }
-        return resolvedChatTranslationState(context: context, peerId: peerId, threadId: threadId, autoTranslateEnabled: access.autoTranslate, onDeviceOnly: access.route == .device)
+        let states = resolvedChatTranslationState(context: context, peerId: peerId, threadId: threadId, autoTranslateEnabled: access.autoTranslate, onDeviceOnly: access.route == .device)
+        return states
         |> map { state -> AyuChatTranslation? in
             guard let state else { return nil }
             return AyuChatTranslation(state: access.route == .unavailable ? state.withIsEnabled(false) : state, route: access.route)

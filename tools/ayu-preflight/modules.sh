@@ -8,6 +8,36 @@ pin=$(python3 -c 'import json; print(json.load(open("versions.json"))["bazel"])'
 ver=${pin%:*}
 [[ $(uname -m) == arm64 ]]
 bazel="$PWD/build-input/bazel-$ver-darwin-arm64"
+make=(python3 -u build-system/Make/Make.py --bazel="$bazel" --cacheDir="$cache")
+config=(--configurationPath=build-system/appstore-configuration.json --xcodeManagedCodesigning)
+core=//submodules/TelegramCore:TelegramCoreTests
+case "$1" in
+    shutdown)
+        if [[ -x "$bazel" ]]; then "$bazel" shutdown; fi
+        exit 0 ;;
+    compile)
+        exec "${make[@]}" build "${config[@]}" --configuration=debug_sim_arm64 --buildNumber=10000 \
+            --target //Telegram:GoldagramPreflight --continueOnError ;;
+    core|tests)
+        if [[ ! -s build-input/test-targets ]]; then
+            echo '::error::No matching simulator runtime installed'
+            exit 1
+        fi
+        if [[ "$1" == core ]]; then
+            classes=$(python3 tools/ayu-preflight/check_tests.py --classes)
+            [[ -n "$classes" ]]
+            echo "Core test classes: $classes"
+            exec "${make[@]}" test "${config[@]}" --target "$core" --testFilter "$classes"
+        fi
+        tests=()
+        while read -r target; do
+            if [[ "$target" != "$core" ]]; then tests+=(--target "$target"); fi
+        done < build-input/test-targets
+        [[ ${#tests[@]} == 16 ]]
+        exec "${make[@]}" test "${config[@]}" "${tests[@]}" ;;
+    prepare) ;;
+    *) exit 2 ;;
+esac
 curl --retry 3 -fsSL -o "$bazel" "https://github.com/bazelbuild/bazel/releases/download/$ver/bazel-$ver-darwin-arm64"
 echo "${pin#*:}  $bazel" | shasum -a 256 -c -
 chmod +x "$bazel"
@@ -56,27 +86,3 @@ with open('Telegram/BUILD','a') as f:
 if runtime:
     Path('build-input/test-targets').write_text('\n'.join(paths)+'\n')
 PY
-make=(python3 -u build-system/Make/Make.py --bazel="$bazel" --cacheDir="$cache")
-config=(--configurationPath=build-system/appstore-configuration.json --xcodeManagedCodesigning)
-failed=0
-"${make[@]}" build "${config[@]}" --configuration=debug_sim_arm64 --buildNumber=10000 \
-    --target //Telegram:GoldagramPreflight --continueOnError || failed=1
-if [[ -f build-input/test-targets ]]; then
-    # The core suite includes long-running unrelated performance tests. Select Ayu classes.
-    core=//submodules/TelegramCore:TelegramCoreTests
-    tests=()
-    while read -r target; do
-        if [[ "$target" != "$core" ]]; then tests+=(--target "$target"); fi
-    done < build-input/test-targets
-    classes=$(python3 tools/ayu-preflight/check_tests.py --classes)
-    [[ -n "$classes" ]]
-    echo "Core test classes: $classes"
-    "${make[@]}" test "${config[@]}" --target "$core" --testFilter "$classes" || failed=1
-    "${make[@]}" test "${config[@]}" "${tests[@]}" || failed=1
-    python3 tools/ayu-preflight/check_tests.py || failed=1
-else
-    echo '::error::No matching simulator runtime installed'
-    failed=1
-fi
-df -h /
-exit "$failed"

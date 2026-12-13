@@ -146,7 +146,12 @@ final class AyuSearchMessagesTests: XCTestCase {
         }
         XCTAssertNil(locallyRenderedMessage(message: source, peers: [:])?.groupingKey)
         XCTAssertEqual(hits[0].groupingKey, source.groupingKey)
-        let filters = AyuMessageFilters(rules: [AyuMessageFilterRule(text: "block")])
+        // No broadcast peer was supplied. Shared rules only apply to these hits
+        // after enabling them in chats, including the General topic.
+        var filters = AyuMessageFilters(rules: [AyuMessageFilterRule(text: "block")])
+        var defaultEvaluation = AyuMessageFilterEvaluation(matcher: AyuMessageFilterMatcher(filters: filters))
+        XCTAssertTrue(defaultEvaluation.hiddenMessageIds(in: hits).isEmpty)
+        filters.enableSharedInChats = true
         var evaluation = AyuMessageFilterEvaluation(matcher: AyuMessageFilterMatcher(filters: filters))
         XCTAssertTrue(evaluation.hiddenMessageIds(in: [hits[0]]).isEmpty)
         XCTAssertEqual(evaluation.hiddenMessageIds(in: [hits[0]], localAlbums: [hits[0].id: [hits[1]]]), [hits[0].id])

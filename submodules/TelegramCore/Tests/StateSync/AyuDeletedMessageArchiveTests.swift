@@ -2164,6 +2164,10 @@ final class AyuDeletedMessageArchiveTests: StateSyncTestCase {
         changes.wait { $0.last == Set([id]) }
         self.fixture.transaction { transaction -> Void in
             _ = ayuClearDeletedMessageSnapshotsAndReadPage(transaction: transaction, peerId: peer)
+            XCTAssertNil(transaction.retrieveItemCacheEntry(id: AyuDetachedEdits.key(peer)))
+            // Reset the source's separate live edit cache before reusing its
+            // message ID in the import destination.
+            ayuRemoveEditHistory(transaction: transaction, id: id)
         }
         changes.wait { $0.last == Set<MessageId>() }
         func apply(_ confirmation: AyuDeletedMessageArchiveImportSummary?) throws -> AyuDeletedMessageArchiveImportSummary {
@@ -2182,11 +2186,19 @@ final class AyuDeletedMessageArchiveTests: StateSyncTestCase {
         self.fixture.transaction { transaction -> Void in
             let live = self.storedMessage(peerId: peer, id: 1, attributes: [EditedMessageAttribute(date: self.baseDate + 90, isHidden: false)])
             let _ = transaction.addMessages([live], location: .UpperHistoryBlock)
+            XCTAssertNotNil(transaction.getMessage(id))
+            XCTAssertTrue(ayuReadableEditHistory(transaction: transaction, id: id).isEmpty)
         }
-        XCTAssertThrowsError(try apply(preview))
+        XCTAssertThrowsError(try apply(preview)) { error in
+            guard case .previewChanged? = error as? AyuDeletedMessageArchiveExchangeError else {
+                return XCTFail("Expected a stale preview, got \(error)")
+            }
+        }
         XCTAssertEqual(try apply(nil).editCount, 0)
         self.fixture.transaction { transaction -> Void in
+            XCTAssertNotNil(transaction.getMessage(id))
             XCTAssertTrue(ayuReadableEditHistory(transaction: transaction, id: id).isEmpty)
+            XCTAssertNil(transaction.retrieveItemCacheEntry(id: AyuDetachedEdits.key(peer)))
             transaction.deleteMessages([id], forEachMedia: nil)
         }
         XCTAssertEqual(try apply(preview), preview)

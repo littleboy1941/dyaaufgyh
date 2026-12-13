@@ -73,7 +73,7 @@ jobs:
   ios:
     if: contains(github.event.head_commit.message, '[modules]')
     runs-on: xcode-27
-    timeout-minutes: 230
+    timeout-minutes: 290
     steps:
       - uses: actions/checkout@v4
         with:
@@ -94,10 +94,28 @@ jobs:
           key: goldagram-preflight-sim-${{ runner.arch }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}
           restore-keys: |
             goldagram-preflight-sim-${{ runner.arch }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-
-      - name: Compile TelegramUI, TelegramCore and run simulator tests
+      - name: Prepare Bazel and simulator targets
+        id: prepare
+        run: bash tools/ayu-preflight/modules.sh prepare
+      - name: Compile TelegramUI, TelegramCore and nine test bundles
         id: modules
         timeout-minutes: 205
-        run: bash tools/ayu-preflight/modules.sh
+        run: bash tools/ayu-preflight/modules.sh compile
+      - name: Test TelegramCore on iPhone Simulator
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        timeout-minutes: 25
+        run: bash tools/ayu-preflight/modules.sh core
+      - name: Test notifications and UI modules on iPhone Simulator
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        timeout-minutes: 40
+        run: bash tools/ayu-preflight/modules.sh tests
+      - name: Check XCTest coverage
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        run: python3 tools/ayu-preflight/check_tests.py
+      - name: Stop Bazel before saving the cache
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        timeout-minutes: 2
+        run: bash tools/ayu-preflight/modules.sh shutdown
       - name: Measure cache
         if: always() && !cancelled()
         id: size
@@ -107,7 +125,8 @@ jobs:
           if [[ -d "$dir" ]]; then
             mb=$(du -sm "$dir" | cut -f1)
             echo "Cache size $mb MB"
-            if (( mb > 20 && mb < 5500 )); then echo 'save=true' >> "$GITHUB_OUTPUT"; fi
+            # 9,370 MiB before compression in the first debug simulator build.
+            if (( mb > 20 )); then echo 'save=true' >> "$GITHUB_OUTPUT"; fi
           fi
       - uses: actions/cache/save@v4
         if: always() && !cancelled() && steps.size.outputs.save == 'true'
