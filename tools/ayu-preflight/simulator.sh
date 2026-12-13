@@ -11,11 +11,14 @@ xcrun simctl list runtimes
 device=$(python3 - <<'PY'
 import json, subprocess, sys
 devices = json.loads(subprocess.check_output(["xcrun","simctl","list","devices","available","-j"]))["devices"]
-phones = [(tuple(int(x) for x in key.split("iOS-")[1].split("-")), d["name"] == "iPhone 17", d["name"], d["udid"])
-          for key, group in devices.items() if ".iOS-" in key for d in group if d["name"].startswith("iPhone")]
+sdk = subprocess.check_output(["xcrun","--sdk","iphonesimulator","--show-sdk-version"],text=True).strip()
+runtimes = json.loads(subprocess.check_output(["xcrun","simctl","list","runtimes","-j"]))["runtimes"]
+versions = {r["identifier"]: r["version"] for r in runtimes if r["name"].startswith("iOS ") and r["isAvailable"]}
+phones = [(versions[key] == sdk, d["name"] == "iPhone 17", tuple(map(int,versions[key].split("."))), d["name"], d["udid"])
+          for key, group in devices.items() if key in versions for d in group if d["name"].startswith("iPhone")]
 if not phones:
     sys.exit("No available iPhone Simulator")
-version, _, name, udid = max(phones)
+_, _, version, name, udid = max(phones)
 print("Simulator runtime:", name, "iOS", ".".join(map(str,version)), file=sys.stderr)
 print(udid)
 PY

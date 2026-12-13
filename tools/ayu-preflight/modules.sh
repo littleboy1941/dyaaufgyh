@@ -28,7 +28,10 @@ from pathlib import Path
 import subprocess,json
 runtimes=json.loads(subprocess.check_output(['xcrun','simctl','list','runtimes','-j']))['runtimes']
 versions=[r['version'] for r in runtimes if r['isAvailable'] and r['name'].startswith('iOS ') and int(r['version'].split('.')[0])>=26]
-runtime='26.5' if '26.5' in versions else max(versions,key=lambda v:tuple(map(int,v.split('.'))),default=None)
+sdk=subprocess.check_output(['xcrun','--sdk','iphonesimulator','--show-sdk-version'],text=True).strip()
+runtime=next((v for v in ('26.5',sdk) if v in versions),None)
+if not runtime:
+    runtime=max(versions,key=lambda v:tuple(map(int,v.split('.'))),default=None)
 print('Simulator runtime:',runtime)
 paths=[
 '//submodules/TelegramCore:TelegramCoreTests',
@@ -65,11 +68,12 @@ if [[ -f build-input/test-targets ]]; then
     while read -r target; do
         if [[ "$target" != "$core" ]]; then tests+=(--target "$target"); fi
     done < build-input/test-targets
-    classes=$(awk '/^final class Ayu.*Tests:/{gsub(/:/,"",$3); print $3}' submodules/TelegramCore/Tests/{,StateSync/}Ayu*Tests.swift | paste -sd, -)
+    classes=$(python3 tools/ayu-preflight/check_tests.py --classes)
     [[ -n "$classes" ]]
     echo "Core test classes: $classes"
     "${make[@]}" test "${config[@]}" --target "$core" --testFilter "$classes" || failed=1
     "${make[@]}" test "${config[@]}" "${tests[@]}" || failed=1
+    python3 tools/ayu-preflight/check_tests.py || failed=1
 else
     echo '::error::No matching simulator runtime installed'
     failed=1
