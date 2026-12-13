@@ -98,7 +98,14 @@ for name in ("AyuAndroidMessageArchive", "AyuAndroidRoomExport"):
     shutil.copyfile(settings / (name + ".swift"), core / (name + ".swift"))
     shutil.copyfile(tests / (name + "Tests.swift"), suite / (name + "Tests.swift"))
 fixture = "AyuAndroidExportFixtureTests.swift"
-write(suite / fixture, replace_once(load(tests / fixture), "Bundle(for: AyuAndroidExportFixtureTests.self)", "Bundle.module"))
+test = replace_once(load(tests / fixture), "Bundle(for: AyuAndroidExportFixtureTests.self)", "Bundle.module")
+# Save only the synthetic single-chat output of the isolated XCTest for Android.
+anchor = "            XCTAssertEqual(output[63], version.rawValue)"
+write(suite / fixture, replace_once(test, anchor, anchor + r'''
+            if let folder = ProcessInfo.processInfo.environment["AYU_TEST_OUTPUT"] {
+                let file = URL(fileURLWithPath: folder, isDirectory: true).appendingPathComponent("room\(version.rawValue).sqlite")
+                try output.write(to: file, options: .withoutOverwriting)
+            }'''))
 for version in (32, 34, 35, 39):
     shutil.copy(tests / "AyuRoomFixtures" / f"ayu-room{version}.sqlite", suite / "Fixtures")
 shutil.copy(here / "WALTests.swift", suite)

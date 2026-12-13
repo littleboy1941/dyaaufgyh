@@ -34,7 +34,22 @@ jobs:
         run: bash tools/ayu-preflight/filters.sh
       - name: Import and export Android Room fixtures
         if: always() && !cancelled()
+        id: room
+        env:
+          AYU_TEST_OUTPUT: ${{ runner.temp }}/synthetic-room
         run: bash tools/ayu-preflight/archive/run.sh
+      - name: Save synthetic Swift outputs for Android readback
+        if: "!cancelled() && steps.room.outcome == 'success'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-room
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/synthetic-room/room32.sqlite
+            ${{ runner.temp }}/synthetic-room/room34.sqlite
+            ${{ runner.temp }}/synthetic-room/room35.sqlite
+            ${{ runner.temp }}/synthetic-room/room39.sqlite
       - name: Typecheck iPhone modules and run isolated XCTest suites
         if: always() && !cancelled()
         run: bash tools/ayu-preflight/isolated.sh

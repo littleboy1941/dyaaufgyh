@@ -16,6 +16,11 @@ mkdir ios
 
 # SwiftPM's resource bundle contains only the four synthetic Android exports.
 # Require the fixture and WAL tests to run, even if XCTest discovery changes.
+if [[ -n "${AYU_TEST_OUTPUT:-}" ]]; then mkdir "$AYU_TEST_OUTPUT"; fi
 xcrun --sdk macosx swift test --jobs 2 2>&1 | tee room-test.log
 grep -Eq 'testAndroidExportsAndSingleChatRoundTrip.*passed' room-test.log
 grep -Eq 'testCommittedEditAndTruncatedJournalOnEveryAndroidVersion.*passed' room-test.log
+if [[ -n "${AYU_TEST_OUTPUT:-}" ]]; then
+    cd "$AYU_TEST_OUTPUT"
+    shasum -a 256 room{32,34,35,39}.sqlite
+fi
