@@ -40,6 +40,11 @@ assert switch[a:b].count("func test") == 1
     (switch[:a]+switch[b:]).replace("import Postbox\n",""))
 batch = Path("submodules/SettingsUI/Sources/AyuFilterBatch.swift").read_text()
 body = batch[batch.index("enum AyuFilterBatch {"):batch.index("private func ayuFilterCleanupPreview")]
+# Include the app's URL and form builders without UIKit or any network calls.
+exchange = Path("submodules/SettingsUI/Sources/AyuAndroidFilterImportUI.swift").read_text()
+for name in ("ayuFilterClipboardLink", "ayuFilterPublicationRequest", "ayuPublishedFilterLink"):
+    start = exchange.index("func " + name + "(")
+    body += "\n" + exchange[start:exchange.index("\n}", start)+2] + "\n"
 (root/"Sources/SettingsUI/Batch.swift").write_text("import Foundation\nimport TelegramCore\n"+body)
 PY
 cat > "$pkg/Package.swift" <<'EOF'

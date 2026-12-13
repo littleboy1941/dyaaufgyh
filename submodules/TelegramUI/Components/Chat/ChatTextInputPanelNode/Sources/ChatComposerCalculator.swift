@@ -70,7 +70,7 @@ enum ChatComposerCalculator {
     }
 
     private static func format(_ value: Double) -> String {
-        return String(format: "%.12g", locale: Locale(identifier: "en_US_POSIX"), value == 0.0 ? 0.0 : value)
+        return String(format: "%.12g", locale: Locale(identifier: "en_US_POSIX"), value == 0.0 ? 0.0 : value).lowercased()
     }
 
     private static func convertUTC(_ expression: String) -> String? {
