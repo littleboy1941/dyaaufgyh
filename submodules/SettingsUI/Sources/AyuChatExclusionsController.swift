@@ -152,9 +152,12 @@ private func ayuPeerSelectionList(context: AccountContext, title: String, info: 
             if let peer {
                 if case .user = peer {
                     actions.append(TextAlertAction(type: .genericAction, title: "Открыть профиль", action: { [weak controller] in
-                        context.sharedContext.pushPeerInfoController(context: context, peer: peer, source: controller, push: { [weak controller] info in
-                            controller?.push(info)
-                        })
+                        Task { @MainActor [weak controller] in
+                            guard let controller else { return }
+                            context.sharedContext.pushPeerInfoController(context: context, peer: peer, source: controller, push: { [weak controller] info in
+                                controller?.push(info)
+                            })
+                        }
                     }))
                 } else {
                     actions.append(TextAlertAction(type: .genericAction, title: "Открыть чат", action: { [weak controller] in

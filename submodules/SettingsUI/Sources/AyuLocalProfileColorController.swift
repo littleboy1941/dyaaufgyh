@@ -48,6 +48,14 @@ private enum AyuProfileEmojiTarget: Int32, CaseIterable {
     }
 }
 
+private struct AyuProfileSelection: Equatable {
+    let name: PeerNameColor?
+    let cover: PeerNameColor?
+    let status: Int64?
+    let pattern: Int64?
+    let reply: Int64?
+}
+
 private struct AyuProfileActions {
     let update: (AyuLocalProfileColorTarget, PeerNameColor?) -> Void
     let show: (AyuProfileEmojiTarget) -> Void
@@ -138,12 +146,17 @@ public func ayuLocalProfileColorController(context: AccountContext) -> ViewContr
     }
     |> distinctUntilChanged
     let selected = context.engine.ayuOwnProfileSettings()
-    |> map { settings, status, pattern in
+    |> map { settings, status, pattern -> AyuProfileSelection in
         let peerId = context.account.peerId
-        return (name: settings.ayuOwnProfileNameColor(for: peerId), cover: settings.ayuOwnProfileCoverColor(for: peerId),
-                status: status, pattern: pattern, reply: settings.ayuOwnReplyPattern(for: peerId))
+        return AyuProfileSelection(
+            name: settings.ayuOwnProfileNameColor(for: peerId),
+            cover: settings.ayuOwnProfileCoverColor(for: peerId),
+            status: status,
+            pattern: pattern,
+            reply: settings.ayuOwnReplyPattern(for: peerId)
+        )
     }
-    |> distinctUntilChanged(isEqual: { $0 == $1 })
+    |> distinctUntilChanged
     let expanded = ValuePromise<AyuProfileEmojiTarget?>(nil, ignoreRepeated: true)
     weak var controller: ItemListController?
     let applyEmoji: (AyuProfileEmojiTarget, Int64?, Int32?) -> Void = { target, id, duration in

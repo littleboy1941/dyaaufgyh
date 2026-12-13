@@ -73,7 +73,7 @@ jobs:
   ios:
     if: contains(github.event.head_commit.message, '[modules]')
     runs-on: xcode-27
-    timeout-minutes: 290
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,7 +97,7 @@ jobs:
       - name: Prepare Bazel and simulator targets
         id: prepare
         run: bash tools/ayu-preflight/modules.sh prepare
-      - name: Compile TelegramUI, TelegramCore and nine test bundles
+      - name: Compile nine simulator test bundles and their dependencies
         id: modules
         timeout-minutes: 205
         run: bash tools/ayu-preflight/modules.sh compile
@@ -112,9 +112,13 @@ jobs:
       - name: Check XCTest coverage
         if: "!cancelled() && steps.prepare.outcome == 'success'"
         run: python3 tools/ayu-preflight/check_tests.py
+      - name: Build TelegramUI framework after the simulator tests
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        timeout-minutes: 60
+        run: bash tools/ayu-preflight/modules.sh ui
       - name: Stop Bazel before saving the cache
         if: "!cancelled() && steps.prepare.outcome == 'success'"
-        timeout-minutes: 2
+        timeout-minutes: 5
         run: bash tools/ayu-preflight/modules.sh shutdown
       - name: Measure cache
         if: always() && !cancelled()

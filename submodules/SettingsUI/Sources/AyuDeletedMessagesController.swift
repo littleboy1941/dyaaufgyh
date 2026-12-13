@@ -450,7 +450,7 @@ public func ayuDeletedMessagesController(context: AccountContext, peerId: Engine
                 isOpeningFile = false
             }
         })
-    }, openPhoto: { id, legacyPhotoId in
+    }, openPhoto: { [loader] id, legacyPhotoId in
         guard !isOpeningFile else { return }
         controller?.view.endEditing(true)
         loader.loadPhoto(context: context, peerId: peerId, id: id, legacyPhotoId: legacyPhotoId) { [weak loader] image in

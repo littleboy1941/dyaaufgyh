@@ -13,12 +13,21 @@ config=(--configurationPath=build-system/appstore-configuration.json --xcodeMana
 core=//submodules/TelegramCore:TelegramCoreTests
 case "$1" in
     shutdown)
-        if [[ -x "$bazel" ]]; then "$bazel" shutdown; fi
+        if [[ -x "$bazel" ]]; then
+            # Only scratch outputs on this disposable runner. Leave --disk_cache intact.
+            if [[ -L bazel-out ]] && (( $(df -k "$cache" | awk 'END {print $4}') < 7 * 1024 * 1024 )); then
+                "$bazel" clean || echo '::warning::Cannot reclaim temporary Bazel output space'
+            fi
+            "$bazel" shutdown
+        fi
         exit 0 ;;
-    compile)
+    compile|ui)
+        target=//Telegram:GoldagramPreflight
+        if [[ "$1" == ui ]]; then target=//Telegram:TelegramUIFramework; fi
         exec "${make[@]}" build "${config[@]}" --configuration=debug_sim_arm64 --buildNumber=10000 \
-            --target //Telegram:GoldagramPreflight --continueOnError ;;
+            --target "$target" --continueOnError ;;
     core|tests)
+        df -h /
         if [[ ! -s build-input/test-targets ]]; then
             echo '::error::No matching simulator runtime installed'
             exit 1
@@ -52,16 +61,26 @@ build --//Telegram:disableExtensions
 test --local_test_jobs=1
 test --test_summary=detailed
 EOF
-# Select one available iOS runtime for the pinned test runners, preferring 26.5.
+# Check the actual device/runtime pair expected by xctestrunner. A runtime
+# listed as available can still reject "simctl create" for an iPhone 17.
 python3 - <<'PY'
 from pathlib import Path
 import subprocess,json
 runtimes=json.loads(subprocess.check_output(['xcrun','simctl','list','runtimes','-j']))['runtimes']
-versions=[r['version'] for r in runtimes if r['isAvailable'] and r['name'].startswith('iOS ') and int(r['version'].split('.')[0])>=26]
-sdk=subprocess.check_output(['xcrun','--sdk','iphonesimulator','--show-sdk-version'],text=True).strip()
-runtime=next((v for v in ('26.5',sdk) if v in versions),None)
-if not runtime:
-    runtime=max(versions,key=lambda v:tuple(map(int,v.split('.'))),default=None)
+versions={r['version'] for r in runtimes if r['isAvailable'] and r['name'].startswith('iOS ')
+          and r['identifier']=='com.apple.CoreSimulator.SimRuntime.iOS-'+r['version'].replace('.','-')
+          and int(r['version'].split('.')[0])>=26}
+runtime=None
+for v in sorted(versions,key=lambda v:tuple(map(int,v.split('.'))),reverse=True):
+    identifier='com.apple.CoreSimulator.SimRuntime.iOS-'+v.replace('.','-')
+    probe=subprocess.run(['xcrun','simctl','create','Preflight-Probe','iPhone 17',identifier],
+                         text=True,capture_output=True,timeout=60)
+    if probe.returncode:
+        print('Simulator probe failed:',v,probe.stderr.strip()[:400])
+        continue
+    subprocess.run(['xcrun','simctl','delete',probe.stdout.strip()],check=True)
+    runtime=v
+    break
 print('Simulator runtime:',runtime)
 paths=[
 '//submodules/TelegramCore:TelegramCoreTests',
@@ -82,7 +101,7 @@ for target in paths:
     if runtime and runtime!='26.5':
         path.write_text(src.replace('os_version = "26.5"', 'os_version = "'+runtime+'"'))
 with open('Telegram/BUILD','a') as f:
-    f.write('\nfilegroup(name="GoldagramPreflight", testonly=True, srcs='+json.dumps([':TelegramUIFramework']+paths)+')\n')
+    f.write('\nfilegroup(name="GoldagramPreflight", testonly=True, srcs='+json.dumps(paths)+')\n')
 if runtime:
     Path('build-input/test-targets').write_text('\n'.join(paths)+'\n')
 PY

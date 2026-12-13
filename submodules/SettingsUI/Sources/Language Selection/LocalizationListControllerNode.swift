@@ -340,6 +340,11 @@ private final class LocalizationListSearchContainerNode: SearchDisplayController
     }
 }
 
+private struct LanguageListTranslationAccess: Equatable {
+    let visible: Bool
+    let available: Bool
+}
+
 private struct LanguageListNodeTransition {
     let deletions: [ListViewDeleteItem]
     let insertions: [ListViewInsertItem]
@@ -478,28 +483,33 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
             break
         }
         
+        let translationInputs = context.engine.data.subscribe(
+            TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
+            TelegramEngine.EngineData.Item.Configuration.Ayu(),
+            TelegramEngine.EngineData.Item.Configuration.App()
+        )
+        let translationAccessSignal: Signal<LanguageListTranslationAccess, NoError> = translationInputs
+        |> map { peer, settings, app -> LanguageListTranslationAccess in
+            let telegramAvailable = canTranslateChats(appConfiguration: app)
+            let route = AyuChatTranslationRoute(isPremium: peer?.isPremium == true, autoTranslate: false, deviceAvailable: settings.ayuDeviceTranslationAvailable, telegramAvailable: telegramAvailable)
+            let visible = telegramAvailable || route == .device
+            return LanguageListTranslationAccess(visible: visible, available: route != .unavailable)
+        }
+        |> distinctUntilChanged
+
         let previousState = Atomic<LocalizationListState?>(value: nil)
         let previousEntriesHolder = Atomic<([LanguageListEntry], PresentationTheme, PresentationStrings)?>(value: nil)
-        self.listDisposable = combineLatest(
+        let listInputs = combineLatest(
             queue: .mainQueue(),
             context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.LocalizationList()),
-            context.engine.data.subscribe(
-                TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
-                TelegramEngine.EngineData.Item.Configuration.Ayu(),
-                TelegramEngine.EngineData.Item.Configuration.App()
-            )
-            |> map { peer, settings, app in
-                let telegramAvailable = canTranslateChats(appConfiguration: app)
-                let route = AyuChatTranslationRoute(isPremium: peer?.isPremium == true, autoTranslate: false, deviceAvailable: settings.ayuDeviceTranslationAvailable, telegramAvailable: telegramAvailable)
-                return (visible: telegramAvailable || route == .device, available: route != .unavailable)
-            }
-            |> distinctUntilChanged(isEqual: { $0 == $1 }),
+            translationAccessSignal,
             context.sharedContext.accountManager.sharedData(keys: [SharedDataKeys.localizationSettings, ApplicationSpecificSharedDataKeys.translationSettings]),
             self.presentationDataValue.get(),
             self.applyingCode.get(),
             revealedCode.get(),
             self.isEditing.get()
-        ).start(next: { [weak self] localizationListState, translationAccess, sharedData, presentationData, applyingCode, revealedCode, isEditing in
+        )
+        self.listDisposable = listInputs.start(next: { [weak self] localizationListState, translationAccess, sharedData, presentationData, applyingCode, revealedCode, isEditing in
             guard let strongSelf = self else {
                 return
             }
