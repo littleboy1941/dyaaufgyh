@@ -225,6 +225,7 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
         var canChangeListMode = false
         
         var resultsTextString: [AnimatedTextComponent.Item] = []
+        var archiveSuffix: (position: String, count: Int)?
         if let externalSearchResultsCount = self.externalSearchResultsCount {
             let value = presentationStringsFormattedNumber(externalSearchResultsCount, params.interfaceState.dateTimeFormat.groupingSeparator)
             let suffix = params.interfaceState.strings.Chat_BottomSearchPanel_StoryCount(externalSearchResultsCount)
@@ -234,7 +235,9 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
                 content: .text(params.interfaceState.strings.Chat_BottomSearchPanel_MessageCountFormat(value, suffix).string)
             )]
         } else if let results = params.interfaceState.search?.resultsState {
-            let displayTotalCount = results.completed ? results.messageIndices.count : Int(results.totalCount)
+            let serverCount = results.completed ? results.messageIndices.count : Int(results.totalCount)
+            let archiveCount = results.archiveHits.count
+            let displayTotalCount = min(Int(Int32.max), serverCount + (params.interfaceState.displayHistoryFilterAsList ? archiveCount : 0))
             if let position = chatSearchResultsPosition(messageIndices: results.messageIndices, currentId: results.currentId) {
                 canChangeListMode = true
                 
@@ -262,11 +265,24 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
                         0: .number(position, minDigits: 1),
                         1: .number(displayTotalCount, minDigits: 1)
                     ])
+                    if archiveCount > 0 {
+                        archiveSuffix = (params.interfaceState.strings.Items_NOfM(String(position), String(displayTotalCount)).string, archiveCount)
+                    }
                 }
+            } else if archiveCount > 0 {
+                canChangeListMode = true
+                resultsTextString = [AnimatedTextComponent.Item(
+                    id: "archive_count",
+                    isUnbreakable: true,
+                    content: .text("Архив · \(archiveCount)")
+                )]
             } else {
-                canChangeListMode = false
-                
-                resultsTextString.append(AnimatedTextComponent.Item(id: AnyHashable("search_no_results"), isUnbreakable: true, content: .text(params.interfaceState.strings.Conversation_SearchNoResults)))
+                // Preserve the way back to chat if the query or a filter
+                // removed the last row while the list was visible.
+                canChangeListMode = params.interfaceState.displayHistoryFilterAsList && !self.alwaysShowTotalMessagesCount
+                if results.state != nil {
+                    resultsTextString.append(AnimatedTextComponent.Item(id: AnyHashable("search_no_results"), isUnbreakable: true, content: .text(params.interfaceState.strings.Conversation_SearchNoResults)))
+                }
             }
         } else if let count = self.tagMessageCount?.count ?? self.totalMessageCount {
             canChangeListMode = count != 0
@@ -474,6 +490,19 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
         }
         
         if !resultsTextString.isEmpty {
+            // The member picker and the list button both share this row.
+            // Keep the full label for VoiceOver even when only +N fits.
+            if let archiveSuffix {
+                let rightLimit = (listModeButtonFrameValue?.minX ?? (params.width - params.rightInset)) - 20.0
+                let availableWidth = rightLimit - nextLeftX
+                for suffix in [" · Архив \(archiveSuffix.count)", " +\(archiveSuffix.count)"] {
+                    let label = (archiveSuffix.position + suffix) as NSString
+                    if ceil(label.size(withAttributes: [.font: labelFont]).width) <= availableWidth {
+                        resultsTextString.append(AnimatedTextComponent.Item(id: "archive_count", isUnbreakable: true, content: .text(suffix)))
+                        break
+                    }
+                }
+            }
             var resultsTextTransition = transition
             let resultsText: ComponentView<Empty>
             if let current = self.resultsText {
@@ -514,6 +543,7 @@ final class ChatTagSearchInputPanelNode: ChatInputPanelNode {
             }
             resultsTextFrameValue = resultsTextFrame
             if let resultsTextView = resultsText.view {
+                resultsTextView.accessibilityValue = archiveSuffix.map { "Архив \($0.count)" }
                 if resultsTextView.superview == nil {
                     resultsTextView.alpha = 0.0
                     self.view.addSubview(resultsTextView)

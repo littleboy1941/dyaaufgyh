@@ -313,6 +313,10 @@ public final class AccountContextImpl: AccountContext {
     public private(set) var audioTranscriptionTrial: AudioTranscription.TrialState
     
     public private(set) var isPremium: Bool
+    public private(set) var ayuLocalPremium: Bool = false
+    public private(set) var ayuMediaOptions = AyuMediaOptions()
+    public private(set) var ayuChatInputOptions = AyuChatInputOptions()
+    private let ayuMediaOptionsDisposable = MetaDisposable()
     
     private var isFrozenDisposable: Disposable?
     public private(set) var isFrozen: Bool
@@ -610,19 +614,32 @@ public final class AccountContextImpl: AccountContext {
             strongSelf.tonGiftStickersPromise.set(.single(stickers))
         })
         
-        self.userLimitsConfigurationDisposable = (self.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: account.peerId))
-        |> mapToSignal { peer -> Signal<(Bool, EngineConfiguration.UserLimits), NoError> in
-            let isPremium = peer?.isPremium ?? false
+        self.ayuMediaOptionsDisposable.set((self.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> map { (AyuMediaOptions(settings: $0), AyuChatInputOptions(settings: $0)) }
+        |> distinctUntilChanged(isEqual: { $0 == $1 })
+        |> deliverOnMainQueue).start(next: { [weak self] media, input in
+            self?.ayuMediaOptions = media
+            self?.ayuChatInputOptions = input
+        }))
+
+        self.userLimitsConfigurationDisposable = (self.engine.data.subscribe(
+            TelegramEngine.EngineData.Item.Peer.Peer(id: account.peerId),
+            TelegramEngine.EngineData.Item.Configuration.Ayu()
+        )
+        |> map { peer, settings in (peer?.isPremium ?? false, settings.localPremium) }
+        |> distinctUntilChanged(isEqual: { $0 == $1 })
+        |> mapToSignal { isPremium, localPremium -> Signal<(Bool, Bool, EngineConfiguration.UserLimits), NoError> in
             return self.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: isPremium))
             |> map { userLimits in
-                return (isPremium, userLimits)
+                return (isPremium, localPremium, userLimits)
             }
         }
-        |> deliverOnMainQueue).startStrict(next: { [weak self] isPremium, userLimits in
+        |> deliverOnMainQueue).startStrict(next: { [weak self] isPremium, localPremium, userLimits in
             guard let self = self else {
                 return
             }
             self.isPremium = isPremium
+            self.ayuLocalPremium = localPremium
             self.userLimits = userLimits
         })
         
@@ -755,6 +772,7 @@ public final class AccountContextImpl: AccountContext {
         self.animatedEmojiStickersDisposable?.dispose()
         self.premiumGiftStickersDisposable?.dispose()
         self.tonGiftStickersDisposable?.dispose()
+        self.ayuMediaOptionsDisposable.dispose()
         self.userLimitsConfigurationDisposable?.dispose()
         self.peerNameColorsConfigurationDisposable?.dispose()
         self.isFrozenDisposable?.dispose()

@@ -2037,6 +2037,9 @@ public protocol AccountContext: AnyObject {
     var availableMessageEffects: Signal<AvailableMessageEffects?, NoError> { get }
     
     var isPremium: Bool { get }
+    var ayuLocalPremium: Bool { get }
+    var ayuMediaOptions: AyuMediaOptions { get }
+    var ayuChatInputOptions: AyuChatInputOptions { get }
     var isFrozen: Bool { get }
     var userLimits: EngineConfiguration.UserLimits { get }
     var peerNameColors: PeerNameColors { get }
@@ -2078,6 +2081,17 @@ public struct AntiSpamBotConfiguration {
         } else {
             return .defaultValue
         }
+    }
+}
+
+public extension AccountContext {
+    // Alternate contexts used by tests and extensions have no local profile.
+    var ayuLocalPremium: Bool { return false }
+    var ayuMediaOptions: AyuMediaOptions { return AyuMediaOptions() }
+    var ayuChatInputOptions: AyuChatInputOptions { return AyuChatInputOptions() }
+
+    func ayuLocalEmojiEnabled(in chatPeerId: EnginePeer.Id?) -> Bool {
+        return self.ayuLocalPremium && chatPeerId?.namespace != Namespaces.Peer.SecretChat
     }
 }
 

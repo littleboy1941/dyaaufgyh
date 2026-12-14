@@ -107,6 +107,7 @@ public struct Namespaces {
         public static let CloudDefaultTagReactions: Int32 = 29
         public static let CloudUniqueStarGifts: Int32 = 30
         public static let NewBotConnectionReviews: Int32 = 31
+        public static let AyuLocalRecentStickers: Int32 = 32
     }
     
     public struct CachedItemCollection {
@@ -174,6 +175,9 @@ public struct Namespaces {
         public static let cachedAgent: Int8 = 63
         public static let transcriptionModels: Int8 = 64
         public static let ayuEditHistory: Int8 = 100
+        public static let ayuDeletedTextArchive: Int8 = 101
+        public static let ayuLocalSavedLabels: Int8 = 102
+        public static let ayuPrivateReadDates: Int8 = 103
     }
     
     public struct UnorderedItemList {

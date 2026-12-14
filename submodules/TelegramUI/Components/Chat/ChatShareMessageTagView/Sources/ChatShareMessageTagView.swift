@@ -35,7 +35,7 @@ public final class ChatShareMessageTagView: UIView, UndoOverlayControllerAdditio
             selectedItems: Set(),
             title: isSingleMessage ? presentationData.strings.Chat_ForwardToSavedMessageTagSelectionTitle : presentationData.strings.Chat_ForwardToSavedMessagesTagSelectionTitle,
             reactionsLocked: false,
-            alwaysAllowPremiumReactions: false,
+            alwaysAllowPremiumReactions: context.ayuLocalPremium && !context.isPremium,
             allPresetReactionsAreAvailable: true,
             getEmojiContent: { animationCache, animationRenderer in
                 let mappedReactionItems: [EmojiComponentReactionItem] = reactionItems.map { reaction -> EmojiComponentReactionItem in

@@ -62,7 +62,7 @@ private class ReplyThreadHistoryContextImpl {
         }
     }
 
-    private var maxReadIncomingMessageIdValue: MessageId?
+    private let maxReadIncomingMessageIdValue: Atomic<MessageId?>
 
     let unreadCount = Promise<Int>()
     private var unreadCountValue: Int = 0 {
@@ -90,7 +90,7 @@ private class ReplyThreadHistoryContextImpl {
         self.maxReadOutgoingMessageIdValue = data.maxReadOutgoingMessageId
         self.maxReadOutgoingMessageId.set(.single(self.maxReadOutgoingMessageIdValue))
 
-        self.maxReadIncomingMessageIdValue = data.maxReadIncomingMessageId
+        self.maxReadIncomingMessageIdValue = Atomic(value: data.maxReadIncomingMessageId)
 
         self.unreadCountValue = data.unreadCount
         self.unreadCount.set(.single(self.unreadCountValue))
@@ -183,25 +183,23 @@ private class ReplyThreadHistoryContextImpl {
         let peerId = self.peerId
         let threadId = self.threadId
         
-        if messageIndex.id.namespace != Namespaces.Message.Cloud {
+        if messageIndex.id.namespace != Namespaces.Message.Cloud || messageIndex.id.peerId != peerId {
             return
         }
 
-        let fromIdExclusive: Int32?
+        let readCursor = self.maxReadIncomingMessageIdValue
         let toIndex = messageIndex
-        if let maxReadIncomingMessageId = self.maxReadIncomingMessageIdValue {
-            fromIdExclusive = maxReadIncomingMessageId.id
-        } else {
-            fromIdExclusive = nil
-        }
-        self.maxReadIncomingMessageIdValue = messageIndex.id
 
         let account = self.account
         
-        let _ = (self.account.postbox.transaction { transaction -> (Api.InputPeer?, Api.InputPeer?, MessageId?, Int?) in
-            guard let peer = transaction.getPeer(peerId) else {
-                return (nil, nil, nil, nil)
+        let _ = (self.account.postbox.transaction { transaction -> (Api.InputPeer?, Api.InputPeer?, MessageId?, Int?, Int32?) in
+            guard !ayuSuppressAutomaticChatRead(transaction: transaction, peerId: peerId, accountPeerId: account.peerId),
+                  let peer = transaction.getPeer(peerId) else {
+                return (nil, nil, nil, nil, nil)
             }
+            // Advance only for an accepted read. The account policy may have changed
+            // since the visible range was reported by the UI.
+            let fromIdExclusive = readCursor.swap(messageIndex.id)?.id
             
             var markMainAsRead = false
             
@@ -303,9 +301,9 @@ private class ReplyThreadHistoryContextImpl {
             let readCount = transaction.getThreadMessageCount(peerId: peerId, threadId: threadId, namespace: Namespaces.Message.Cloud, fromIdExclusive: fromIdExclusive, toIndex: toIndex)
             let topMessageId = transaction.getMessagesWithThreadId(peerId: peerId, namespace: Namespaces.Message.Cloud, threadId: threadId, from: MessageIndex.upperBound(peerId: peerId, namespace: Namespaces.Message.Cloud), includeFrom: false, to: MessageIndex.lowerBound(peerId: peerId, namespace: Namespaces.Message.Cloud), limit: 1).first?.id
             
-            return (inputPeer, subPeerId, topMessageId, readCount)
+            return (inputPeer, subPeerId, topMessageId, readCount, fromIdExclusive)
         }
-        |> deliverOnMainQueue).start(next: { [weak self] inputPeer, subPeerId, topMessageId, readCount in
+        |> deliverOnMainQueue).start(next: { [weak self] inputPeer, subPeerId, topMessageId, readCount, fromIdExclusive in
             guard let strongSelf = self else {
                 return
             }
@@ -334,7 +332,7 @@ private class ReplyThreadHistoryContextImpl {
                 if let indices = state.holeIndices[messageIndex.id.namespace] {
                     let fromIdInt: Int
                     if let fromIdExclusive = fromIdExclusive {
-                        fromIdInt = Int(fromIdExclusive + 1)
+                        fromIdInt = Int(fromIdExclusive) + 1
                     } else {
                         fromIdInt = 1
                     }
@@ -367,7 +365,7 @@ private class ReplyThreadHistoryContextImpl {
                             guard let strongSelf = self else {
                                 return
                             }
-                            strongSelf.maxReadIncomingMessageIdValue = incomingMessageId
+                            let _ = strongSelf.maxReadIncomingMessageIdValue.swap(incomingMessageId)
                             strongSelf.unreadCountValue = count
                         }
                     }

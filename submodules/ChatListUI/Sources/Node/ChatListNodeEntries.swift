@@ -4,6 +4,7 @@ import TelegramCore
 import TelegramPresentationData
 import MergeLists
 import AccountContext
+import SwiftSignalKit
 
 public enum ChatListNodeEntryId: Hashable {
     case Header
@@ -194,6 +195,7 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
         
         /// The server marked the chat as spam (`EngineChatList.Item.isSpam`): the SPAM badge.
         public internal(set) var isSpam: Bool = false
+        var ayuMessageFilterPlaceholder: String?
         
         public static func ==(lhs: PeerEntryData, rhs: PeerEntryData) -> Bool {
             if lhs.index != rhs.index {
@@ -206,6 +208,9 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
                 return false
             }
             if lhs.isSpam != rhs.isSpam {
+                return false
+            }
+            if lhs.ayuMessageFilterPlaceholder != rhs.ayuMessageFilterPlaceholder {
                 return false
             }
             if lhs.presentationData !== rhs.presentationData {
@@ -359,6 +364,7 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
     }
     
     public struct GroupReferenceEntryData: Equatable {
+        var ayuMessageFilterPlaceholder: String?
         public internal(set) var index: EngineChatList.Item.Index
         public internal(set) var presentationData: ChatListPresentationData
         public internal(set) var groupId: EngineChatList.Group
@@ -398,6 +404,9 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
         }
         
         public static func ==(lhs: GroupReferenceEntryData, rhs: GroupReferenceEntryData) -> Bool {
+            if lhs.ayuMessageFilterPlaceholder != rhs.ayuMessageFilterPlaceholder {
+                return false
+            }
             if lhs.index != rhs.index {
                 return false
             }
@@ -635,7 +644,68 @@ private func chatListItemIsPinned(_ item: EngineChatList.Item?) -> Bool {
     return false
 }
 
-public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNodeState, savedMessagesPeer: EnginePeer?, foundPeers: [(EnginePeer, EnginePeer?)], hideArchivedFolderByDefault: Bool, displayArchiveIntro: Bool, mode: ChatListNodeMode, chatListLocation: ChatListControllerLocation, contacts: [ChatListContactPeer], accountPeerId: EnginePeer.Id, isMainTab: Bool) -> (entries: [ChatListNodeEntry], loading: Bool) {
+let ayuChatListFilterPlaceholder = "Сообщение скрыто фильтром"
+
+func ayuChatListPreviewPlaceholder(messages: [EngineMessage], peer: EngineRenderedPeer, accountPeerId: EnginePeer.Id, topicId: Int64? = nil, albums: [EngineMessage.Id: [EngineMessage]] = [:], evaluation: inout AyuMessageFilterEvaluation?) -> String? {
+    guard evaluation != nil, let message = messages.last, message.ayuCanFilterContent,
+          message.id.peerId != accountPeerId, !message.id.peerId.isRepliesOrVerificationCodes else {
+        return nil
+    }
+    let source = message.id.peerId == peer.peerId ? peer.chatMainPeer : chatListCommunitySource(chatPeer: peer, message: message, hasTags: false)?.peer
+    let broadcast: Bool
+    switch source {
+    case let .user(user)? where user.restrictionInfo == nil && (topicId == nil || user.isForum):
+        broadcast = false
+    case .legacyGroup? where topicId == nil:
+        broadcast = false
+    case let .channel(channel)? where channel.restrictionInfo == nil && !channel.isMonoForum && (topicId == nil || channel.isForum):
+        if case .broadcast = channel.info {
+            broadcast = true
+        } else {
+            broadcast = false
+        }
+    default:
+        return nil
+    }
+    if let topicId, message.ayuFilterThreadId != topicId {
+        return nil
+    }
+    if evaluation?.shouldHideMessage(message, isBroadcastChannel: broadcast) == true {
+        return ayuChatListFilterPlaceholder
+    }
+    guard message.groupingKey != nil else {
+        return nil
+    }
+    // The caption may belong to an earlier photo. Keep the original row and its navigation target.
+    for member in albums[message.id] ?? messages {
+        guard member.id != message.id, message.ayuSharesFilterAlbum(with: member) else {
+            continue
+        }
+        if evaluation?.shouldHideMessage(member, isBroadcastChannel: broadcast) == true {
+            return ayuChatListFilterPlaceholder
+        }
+    }
+    return nil
+}
+
+private let ayuChatListPreviewFilterQueue = Queue(name: "Goldagram.ChatListPreviewFilter", qos: .userInitiated)
+
+func ayuChatListPreviewMatcher(context: AccountContext, location: ChatListControllerLocation, mode: ChatListNodeMode) -> Signal<AyuMessageFilterMatcher?, NoError> {
+    guard case .chatList = mode else {
+        return .single(nil)
+    }
+    if case .savedMessagesChats = location {
+        return .single(nil)
+    }
+    return context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.AyuFilters())
+    |> distinctUntilChanged
+    |> deliverOn(ayuChatListPreviewFilterQueue)
+    |> map { filters in
+        return filters.hasEnabledRules ? AyuMessageFilterMatcher(filters: filters) : nil
+    }
+}
+
+public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNodeState, savedMessagesPeer: EnginePeer?, foundPeers: [(EnginePeer, EnginePeer?)], hideArchivedFolderByDefault: Bool, displayArchiveIntro: Bool, mode: ChatListNodeMode, chatListLocation: ChatListControllerLocation, contacts: [ChatListContactPeer], accountPeerId: EnginePeer.Id, isMainTab: Bool, ayuPreviewFilters: AyuChatListPreviewFilters? = nil) -> (entries: [ChatListNodeEntry], loading: Bool) {
     var groupItems = view.groupItems
     if isMainTab && state.archiveStoryState != nil && groupItems.isEmpty {
         groupItems.append(EngineChatList.GroupItem(
@@ -702,6 +772,7 @@ public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNode
     // chat's last message, unread and mute state and whether it is pinned (not its draft or typing).
     var savedMessagesItem: EngineChatList.Item?
     var foundPeerItems: [EnginePeer.Id: EngineChatList.Item] = [:]
+    var ayuPreviewEvaluation = ayuPreviewFilters.map { AyuMessageFilterEvaluation(matcher: $0.matcher) }
     
     loop: for entry in view.items {
         var peerId: EnginePeer.Id?
@@ -808,6 +879,9 @@ public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNode
             displayAsTopicList: entry.displayAsTopicList
         )
         peerEntryData.isSpam = entry.isSpam
+        if let ayuPreviewFilters, !entry.displayAsTopicList {
+            peerEntryData.ayuMessageFilterPlaceholder = ayuChatListPreviewPlaceholder(messages: updatedMessages, peer: entry.renderedPeer, accountPeerId: accountPeerId, topicId: threadId, albums: ayuPreviewFilters.albums, evaluation: &ayuPreviewEvaluation)
+        }
         let entry: ChatListNodeEntry = .PeerEntry(peerEntryData)
         
         if let threadInfo, threadInfo.isHidden {
@@ -976,7 +1050,7 @@ public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNode
                 if let archiveStoryState = state.archiveStoryState {
                     mappedStoryState = archiveStoryState
                 }
-                result.append(.GroupReferenceEntry(ChatListNodeEntry.GroupReferenceEntryData(
+                var groupEntry = ChatListNodeEntry.GroupReferenceEntryData(
                     index: .chatList(EngineChatList.Item.Index.ChatList(pinningIndex: pinningIndex, messageIndex: messageIndex)),
                     presentationData: state.presentationData,
                     groupId: groupReference.id,
@@ -988,7 +1062,12 @@ public func chatListNodeEntriesForView(view: EngineChatList, state: ChatListNode
                     hiddenByDefault: hideArchivedFolderByDefault,
                     appearsPinned: hasPinned,
                     storyState: mappedStoryState
-                )))
+                )
+                // With a single archived chat the archive row renders its last message too.
+                if let ayuPreviewFilters, let message = groupReference.topMessage, let peer = groupReference.items.first?.peer {
+                    groupEntry.ayuMessageFilterPlaceholder = ayuChatListPreviewPlaceholder(messages: [message], peer: peer, accountPeerId: accountPeerId, albums: ayuPreviewFilters.albums, evaluation: &ayuPreviewEvaluation)
+                }
+                result.append(.GroupReferenceEntry(groupEntry))
                 if pinningIndex != 0 {
                     pinningIndex -= 1
                     hasPinned = true

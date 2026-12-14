@@ -4,8 +4,23 @@ internal import TelegramApi
 import SwiftSignalKit
 
 
-func _internal_applyMaxReadIndexInteractively(postbox: Postbox, stateManager: AccountStateManager, index: MessageIndex) -> Signal<Void, NoError> {
+func ayuSuppressAutomaticChatRead(transaction: Transaction, peerId: PeerId, accountPeerId: PeerId) -> Bool {
+    guard peerId != accountPeerId,
+          [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(peerId.namespace) else {
+        return false
+    }
+    let settings = transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self) ?? .default
+    return settings.ghostSuppressesAutomaticChatReadReports(in: peerId)
+}
+
+func _internal_applyMaxReadIndexInteractively(postbox: Postbox, stateManager: AccountStateManager, index: MessageIndex, automaticAccountPeerId: PeerId? = nil) -> Signal<Void, NoError> {
     return postbox.transaction { transaction -> Void in
+        // Postbox also advances the peer's other namespaces up to this timestamp.
+        // A visible local item must not advance a protected cloud read marker.
+        if let automaticAccountPeerId,
+           ayuSuppressAutomaticChatRead(transaction: transaction, peerId: index.id.peerId, accountPeerId: automaticAccountPeerId) {
+            return
+        }
         _internal_applyMaxReadIndexInteractively(transaction: transaction, stateManager: stateManager, index: index)
     }
 }
@@ -29,9 +44,13 @@ func _internal_applyMaxReadIndexInteractively(postbox: Postbox, stateManager: Ac
 ///
 /// Reports whether a read was applied, so a caller that has to answer the user - a Siri
 /// intent - can say it did nothing rather than claim success.
-func _internal_applyMaxReadMessageIdInteractively(postbox: Postbox, stateManager: AccountStateManager, messageId: MessageId) -> Signal<Bool, NoError> {
+func _internal_applyMaxReadMessageIdInteractively(postbox: Postbox, stateManager: AccountStateManager, messageId: MessageId, automaticAccountPeerId: PeerId? = nil) -> Signal<Bool, NoError> {
     return postbox.transaction { transaction -> Bool in
         guard messageId.peerId.namespace != Namespaces.Peer.SecretChat else {
+            return false
+        }
+        if let automaticAccountPeerId,
+           ayuSuppressAutomaticChatRead(transaction: transaction, peerId: messageId.peerId, accountPeerId: automaticAccountPeerId) {
             return false
         }
         // A channel the account is not a member of has no read state to apply to.

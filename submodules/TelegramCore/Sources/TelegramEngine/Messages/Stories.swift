@@ -2107,9 +2107,20 @@ func _internal_deleteStories(account: Account, peerId: PeerId, ids: [Int32]) -> 
     }
 }
 
+private func ayuSuppressStoryViewReport(transaction: Transaction, peerId: PeerId, accountPeerId: PeerId) -> Bool {
+    guard peerId != accountPeerId else {
+        return false
+    }
+    let settings = transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self) ?? .default
+    return settings.ghostSuppressesStoryViewReports
+}
+
 func _internal_markStoryAsSeen(account: Account, peerId: PeerId, id: Int32, asPinned: Bool) -> Signal<Never, NoError> {
     if asPinned {
         return account.postbox.transaction { transaction -> Api.InputPeer? in
+            guard !ayuSuppressStoryViewReport(transaction: transaction, peerId: peerId, accountPeerId: account.peerId) else {
+                return nil
+            }
             return transaction.getPeer(peerId).flatMap(apiInputPeer)
         }
         |> mapToSignal { inputPeer -> Signal<Never, NoError> in
@@ -2139,7 +2150,10 @@ func _internal_markStoryAsSeen(account: Account, peerId: PeerId, id: Int32, asPi
             
             #if DEBUG && false
             #else
-            _internal_addSynchronizeViewStoriesOperation(peerId: peerId, storyId: id, transaction: transaction)
+            // Keep the local seen state while leaving the existing outbox to send its queued reports.
+            if !ayuSuppressStoryViewReport(transaction: transaction, peerId: peerId, accountPeerId: account.peerId) {
+                _internal_addSynchronizeViewStoriesOperation(peerId: peerId, storyId: id, transaction: transaction)
+            }
             #endif
             
             return transaction.getPeer(peerId).flatMap(apiInputUser)

@@ -59,17 +59,59 @@ public enum ChatTitlePanelContext: Equatable, Comparable {
 
 public struct ChatSearchResultsState: Equatable {
     public let messageIndices: [MessageIndex]
-    public let currentId: MessageId?
-    public let state: SearchMessagesState
+    public private(set) var currentId: MessageId?
+    // Local hits can arrive before the first network response. In that case
+    // there is no server cursor to advance or reuse for another query.
+    public let state: SearchMessagesState?
     public let totalCount: Int32
     public let completed: Bool
-    
-    public init(messageIndices: [MessageIndex], currentId: MessageId?, state: SearchMessagesState, totalCount: Int32, completed: Bool) {
-        self.messageIndices = messageIndices
-        self.currentId = currentId
+    // Local snapshots appear only in the results list. They are never valid
+    // targets for the chat arrows, server pagination or history highlighting.
+    public let archiveHits: [AyuArchiveSearchHit]
+
+    public init(messageIndices: [MessageIndex], currentId: MessageId?, state: SearchMessagesState?, totalCount: Int32, completed: Bool, archiveHits: [AyuArchiveSearchHit] = []) {
+        // A migrated group can have hits from two peers with overlapping
+        // numeric ids. Keep exactly the rows the two lists can display.
+        var ids = Set<MessageId>()
+        let uniqueIndices = messageIndices.filter { ids.insert($0.id).inserted }
+        self.messageIndices = uniqueIndices
+        self.currentId = currentId.flatMap { ids.contains($0) ? $0 : nil } ?? uniqueIndices.last?.id
         self.state = state
-        self.totalCount = totalCount
+        let loaded = Int32(clamping: uniqueIndices.count)
+        self.totalCount = completed ? loaded : max(loaded, totalCount)
         self.completed = completed
+        self.archiveHits = archiveHits.filter { ids.insert($0.index.id).inserted }
+    }
+
+    /// Keep the exact selected message while older pages are inserted.
+    public init(result: SearchMessagesResult, state: SearchMessagesState, selectedId: EngineMessage.Id?, archiveHits: [AyuArchiveSearchHit] = []) {
+        self.init(messageIndices: result.messages.map { $0.index }.sorted(), currentId: selectedId, state: state, totalCount: result.totalCount, completed: result.completed, archiveHits: archiveHits)
+    }
+
+    public var currentIndex: EngineMessage.Index? {
+        guard let currentId else { return nil }
+        return self.messageIndices.first(where: { $0.id == currentId })
+    }
+
+    public static func awaitingServer(archiveHits: [AyuArchiveSearchHit] = []) -> ChatSearchResultsState {
+        return ChatSearchResultsState(messageIndices: [], currentId: nil, state: nil, totalCount: 0, completed: false, archiveHits: archiveHits)
+    }
+
+    public func withUpdatedArchiveHits(_ hits: [AyuArchiveSearchHit]) -> ChatSearchResultsState {
+        return ChatSearchResultsState(messageIndices: self.messageIndices, currentId: self.currentId, state: self.state, totalCount: self.totalCount, completed: self.completed, archiveHits: hits)
+    }
+
+    public func withUpdatedCurrentId(_ id: EngineMessage.Id) -> ChatSearchResultsState {
+        guard self.navigationIndex(for: id) != nil else { return self }
+        var copy = self
+        copy.currentId = id
+        return copy
+    }
+
+    /// The chat stores ascending indices. A list can still be displaying a
+    /// previous page when another page inserts older rows at the beginning.
+    public func navigationIndex(for messageId: EngineMessage.Id) -> Int? {
+        return self.messageIndices.firstIndex(where: { $0.id == messageId })
     }
 }
     
@@ -83,12 +125,14 @@ public struct ChatSearchData: Equatable {
     public let domain: ChatSearchDomain
     public let domainSuggestionContext: ChatSearchDomainSuggestionContext
     public let resultsState: ChatSearchResultsState?
+    public let mediaFilter: EngineMessage.Tags?
     
-    public init(query: String = "", domain: ChatSearchDomain = .everything, domainSuggestionContext: ChatSearchDomainSuggestionContext = .none, resultsState: ChatSearchResultsState? = nil) {
+    public init(query: String = "", domain: ChatSearchDomain = .everything, domainSuggestionContext: ChatSearchDomainSuggestionContext = .none, resultsState: ChatSearchResultsState? = nil, mediaFilter: EngineMessage.Tags? = nil) {
         self.query = query
         self.domain = domain
         self.domainSuggestionContext = domainSuggestionContext
         self.resultsState = resultsState
+        self.mediaFilter = mediaFilter
     }
     
     public static func ==(lhs: ChatSearchData, rhs: ChatSearchData) -> Bool {
@@ -104,23 +148,34 @@ public struct ChatSearchData: Equatable {
         if lhs.resultsState != rhs.resultsState {
             return false
         }
-        return true
+        return lhs.mediaFilter == rhs.mediaFilter
     }
     
     public func withUpdatedQuery(_ query: String) -> ChatSearchData {
-        return ChatSearchData(query: query, domain: self.domain, domainSuggestionContext: self.domainSuggestionContext, resultsState: self.resultsState)
+        return ChatSearchData(query: query, domain: self.domain, domainSuggestionContext: self.domainSuggestionContext, resultsState: self.query == query ? self.resultsState : nil, mediaFilter: self.mediaFilter)
     }
     
     public func withUpdatedDomain(_ domain: ChatSearchDomain) -> ChatSearchData {
-        return ChatSearchData(query: self.query, domain: domain, domainSuggestionContext: self.domainSuggestionContext, resultsState: self.resultsState)
+        let sameDomain: Bool
+        if case let .member(previous) = self.domain, case let .member(next) = domain {
+            sameDomain = previous.id == next.id
+        } else {
+            sameDomain = self.domain == domain
+        }
+        return ChatSearchData(query: self.query, domain: domain, domainSuggestionContext: self.domainSuggestionContext, resultsState: sameDomain ? self.resultsState : nil, mediaFilter: self.mediaFilter)
     }
     
     public func withUpdatedDomainSuggestionContext(_ domain: ChatSearchDomainSuggestionContext) -> ChatSearchData {
-        return ChatSearchData(query: self.query, domain: self.domain, domainSuggestionContext: domainSuggestionContext, resultsState: self.resultsState)
+        return ChatSearchData(query: self.query, domain: self.domain, domainSuggestionContext: domainSuggestionContext, resultsState: self.resultsState, mediaFilter: self.mediaFilter)
     }
     
     public func withUpdatedResultsState(_ resultsState: ChatSearchResultsState?) -> ChatSearchData {
-        return ChatSearchData(query: self.query, domain: self.domain, domainSuggestionContext: self.domainSuggestionContext, resultsState: resultsState)
+        return ChatSearchData(query: self.query, domain: self.domain, domainSuggestionContext: self.domainSuggestionContext, resultsState: resultsState, mediaFilter: self.mediaFilter)
+    }
+
+    public func withUpdatedMediaFilter(_ mediaFilter: EngineMessage.Tags?) -> ChatSearchData {
+        if self.mediaFilter == mediaFilter { return self }
+        return ChatSearchData(query: self.query, domain: self.domain, domainSuggestionContext: self.domainSuggestionContext, mediaFilter: mediaFilter)
     }
 }
 
@@ -350,6 +405,7 @@ public struct ChatActiveGroupCallInfo: Equatable {
 }
 
 public struct ChatPresentationTranslationState: Equatable {
+    public var onDeviceOnly: Bool
     public var isEnabled: Bool
     public var fromLang: String
     public var toLang: String
@@ -357,8 +413,10 @@ public struct ChatPresentationTranslationState: Equatable {
     public init(
         isEnabled: Bool,
         fromLang: String,
-        toLang: String
+        toLang: String,
+        onDeviceOnly: Bool = false
     ) {
+        self.onDeviceOnly = onDeviceOnly
         self.isEnabled = isEnabled
         self.fromLang = fromLang
         self.toLang = toLang

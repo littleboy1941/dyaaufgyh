@@ -154,8 +154,15 @@ private func sendScheduledMessageNow(postbox: Postbox, network: Network, stateMa
             return .generic
         }
         |> mapToSignal { updates -> Signal<Never, SendScheduledMessageNowError> in
-            stateManager.addUpdates(updates)
-            return .complete()
+            return postbox.transaction { transaction -> Void in
+                stateManager.addUpdates(updates)
+                if messageId.namespace == Namespaces.Message.ScheduledCloud, let message = transaction.getMessage(messageId),
+                   ayuGhostCanReadAfterInteraction(attributes: message.attributes, media: message.media) {
+                    ayuGhostReadAfterInteraction(transaction: transaction, stateManager: stateManager, peerId: messageId.peerId, threadId: message.threadId)
+                }
+            }
+            |> castError(SendScheduledMessageNowError.self)
+            |> ignoreValues
         }
     }
 }

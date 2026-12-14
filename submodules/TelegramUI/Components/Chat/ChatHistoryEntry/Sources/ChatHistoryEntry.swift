@@ -67,6 +67,7 @@ public enum ChatHistoryEntry: Identifiable, Comparable {
     case MessageGroupEntry(Int64, [(EngineRawMessage, Bool, ChatHistoryMessageSelection, ChatMessageEntryAttributes, EngineMessageHistoryEntryLocation?)], ChatPresentationData)
     case UnreadEntry(EngineMessage.Index, ChatPresentationData)
     case ReplyCountEntry(EngineMessage.Index, Bool, Int, ChatPresentationData)
+    case AyuArchiveEntry(AyuChatArchiveRow, ChatPresentationData)
     case ChatInfoEntry(ChatInfoData, ChatPresentationData)
     
     public var stableId: UInt64 {
@@ -78,7 +79,9 @@ public enum ChatHistoryEntry: Identifiable, Comparable {
             let type: UInt64
             switch attributes.contentTypeHint {
             case .generic:
-                type = 2
+                // A filtered sticker must switch to a text bubble and back. The
+                // list reuses the node class for updates with the same identity.
+                type = attributes.ayuFilterPlaceholder == nil ? 2 : 8
             case .largeEmoji:
                 type = 3
             case .animatedEmoji:
@@ -91,6 +94,9 @@ public enum ChatHistoryEntry: Identifiable, Comparable {
             return UInt64(4) << 40
         case .ReplyCountEntry:
             return UInt64(5) << 40
+        case let .AyuArchiveEntry(row, _):
+            // Chat-scoped cloud ids. Bit 41 stays clear unlike every group id.
+            return (UInt64(9) << 40) | UInt64(UInt32(bitPattern: row.index.id.id))
         case let .ChatInfoEntry(infoData, _):
             switch infoData {
             case .newThreadInfo:
@@ -111,6 +117,8 @@ public enum ChatHistoryEntry: Identifiable, Comparable {
             return index
         case let .ReplyCountEntry(index, _, _, _):
             return index
+        case let .AyuArchiveEntry(row, _):
+            return row.index
         case let .ChatInfoEntry(infoData, _):
             switch infoData {
             case .newThreadInfo:
@@ -131,6 +139,8 @@ public enum ChatHistoryEntry: Identifiable, Comparable {
                 return index
             case let .ReplyCountEntry(index, _, _, _):
                 return index
+            case let .AyuArchiveEntry(row, _):
+                return row.index
             case let .ChatInfoEntry(infoData, _):
                 switch infoData {
                 case .newThreadInfo:
@@ -147,6 +157,8 @@ public enum ChatHistoryEntry: Identifiable, Comparable {
             return message.timestamp
         case let .MessageGroupEntry(_, messages, _):
             return messages[0].0.timestamp
+        case let .AyuArchiveEntry(row, _):
+            return row.index.timestamp
         default:
             return nil
         }
@@ -304,6 +316,9 @@ public enum ChatHistoryEntry: Identifiable, Comparable {
                 } else {
                     return false
                 }
+            case let .AyuArchiveEntry(lhsRow, lhsPresentationData):
+                guard case let .AyuArchiveEntry(rhsRow, rhsPresentationData) = rhs else { return false }
+                return lhsRow == rhsRow && lhsPresentationData === rhsPresentationData
             case let .ChatInfoEntry(lhsData, lhsPresentationData):
                 if case let .ChatInfoEntry(rhsData, rhsPresentationData) = rhs, lhsData == rhsData, lhsPresentationData === rhsPresentationData {
                     return true

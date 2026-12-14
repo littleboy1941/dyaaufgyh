@@ -42,6 +42,61 @@ import AdsReportScreen
 import WalletContext
 import WalletSendScreen
  
+// No fetches. Display only dates and attachment metadata already on this message.
+private func ayuMessageDetails(_ message: EngineRawMessage, cachedRead: Int32?) -> String {
+    var lines = ["Сообщение №\(message.id.id)"]
+    func addDate(_ label: String, _ timestamp: Int32?) {
+        guard let timestamp, timestamp > 0 else { return }
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        lines.append(label + " · " + DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .medium))
+    }
+    func safeLabel(_ value: String) -> String {
+        var result = ""
+        for scalar in value.unicodeScalars.prefix(128) {
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: result.append(" ")
+            default: result.unicodeScalars.append(scalar)
+            }
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    func mediaSize(_ bytes: Int64?) {
+        guard let bytes, bytes > 0 else { return }
+        lines.append("Размер · " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+    }
+    func resolution(_ width: Int32, _ height: Int32) {
+        if width > 0 && height > 0 { lines.append("Разрешение · \(width) × \(height)") }
+    }
+    func datacenter(_ id: Int?) {
+        if let id, id > 0 { lines.append("Дата-центр файла · \(id)") }
+    }
+    addDate("Отправлено", message.timestamp)
+    addDate("Исходное сообщение", message.forwardInfo?.date)
+    addDate("Изменено", message.attributes.compactMap { ($0 as? EditedMessageAttribute)?.date }.first)
+    addDate("Удалено", message.ayuDeletedDate)
+    addDate("Прочитано (локально)", cachedRead)
+    for media in message.media {
+        if let file = media as? TelegramMediaFile {
+            if let name = file.fileName.map(safeLabel), !name.isEmpty { lines.append("Файл · " + name) }
+            let type = safeLabel(file.mimeType)
+            if !type.isEmpty { lines.append("MIME · " + type) }
+            mediaSize(file.size)
+            if let size = file.dimensions { resolution(size.width, size.height) }
+            if let duration = file.duration, duration.isFinite, duration > 0 {
+                lines.append(String(format: "Длительность · %.1f с", duration))
+            }
+            datacenter((file.resource as? CloudDocumentMediaResource)?.datacenterId)
+            break
+        } else if let image = media as? TelegramMediaImage, let best = largestImageRepresentation(image.representations) {
+            resolution(best.dimensions.width, best.dimensions.height)
+            mediaSize(best.resource.size)
+            datacenter((best.resource as? CloudPhotoSizeMediaResource)?.datacenterId)
+            break
+        }
+    }
+    return lines.joined(separator: "\n")
+}
+
 private struct MessageContextMenuData {
     let starStatus: Bool?
     let canReply: Bool
@@ -50,6 +105,8 @@ private struct MessageContextMenuData {
     let canSelect: Bool
     let resourceStatus: EngineMediaResource.FetchStatus?
     let messageActions: ChatAvailableMessageActions
+    let showMessageDetails: Bool
+    let suppressesAutomaticRead: Bool
 }
 
 func canEditMessage(context: AccountContext, limitsConfiguration: EngineConfiguration.Limits, message: EngineRawMessage) -> Bool {
@@ -848,6 +905,8 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
     )
     
     struct InfoSummaryData {
+        var savedReadDate: Int32?
+        var lastIncomingDate: Int32?
         var linkedDiscusionPeerId: EnginePeerCachedInfoItem<EnginePeer.Id?>
         var canViewStats: Bool
         var participantCount: Int?
@@ -861,7 +920,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
         }
     }
     
-    let infoSummaryData = context.engine.data.get(
+    let peerSummaryData = context.engine.data.get(
         TelegramEngine.EngineData.Item.Peer.LinkedDiscussionPeerId(id: messages[0].id.peerId),
         TelegramEngine.EngineData.Item.Peer.CanViewStats(id: messages[0].id.peerId),
         TelegramEngine.EngineData.Item.Peer.ParticipantCount(id: messages[0].id.peerId),
@@ -874,6 +933,14 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
             participantCount: participantCount,
             messageReadStatsAreHidden: messageReadStatsAreHidden
         )
+    }
+
+    let infoSummaryData = combineLatest(peerSummaryData, context.engine.ayuPrivateMessageDates(id: message.id))
+    |> map { summary, dates -> InfoSummaryData in
+        var summary = summary
+        summary.savedReadDate = dates.read
+        summary.lastIncomingDate = dates.incoming
+        return summary
     }
 
     let readCounters: Signal<Bool, NoError>
@@ -907,10 +974,14 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
         context.engine.stickers.availableReactions(),
         context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.translationSettings, SharedDataKeys.loggingSettings]) |> take(1),
         context.engine.peers.notificationSoundList() |> take(1),
-        context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
+        context.engine.data.get(
+            TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
+            TelegramEngine.EngineData.Item.Configuration.Ayu()
+        )
     )
-    |> map { limitsAndAppConfig, stickerSaveStatus, resourceStatus, messageActions, updatingMessageMedia, infoSummaryData, isMessageRead, messageViewsPrivacyTips, availableReactions, sharedData, notificationSoundList, accountPeer -> (MessageContextMenuData, [EngineMessage.Id: ChatUpdatingMessageMedia], InfoSummaryData, AppConfiguration, Bool, Int32, AvailableReactions?, TranslationSettings, LoggingSettings, NotificationSoundList?, EnginePeer?) in
+    |> map { limitsAndAppConfig, stickerSaveStatus, resourceStatus, messageActions, updatingMessageMedia, infoSummaryData, isMessageRead, messageViewsPrivacyTips, availableReactions, sharedData, notificationSoundList, accountData -> (MessageContextMenuData, [EngineMessage.Id: ChatUpdatingMessageMedia], InfoSummaryData, AppConfiguration, Bool, Int32, AvailableReactions?, TranslationSettings, LoggingSettings, NotificationSoundList?, EnginePeer?) in
         let (limitsConfiguration, appConfig) = limitsAndAppConfig
+        let (accountPeer, ayuSettings) = accountData
         var canEdit = false
         if !isAction {
             let message = messages[0]
@@ -954,7 +1025,9 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
             canEdit: canEdit && !isEmbeddedMode,
             canSelect: canSelect && !isEmbeddedMode,
             resourceStatus: resourceStatus,
-            messageActions: messageActions
+            messageActions: messageActions,
+            showMessageDetails: ayuSettings.showMessageDetails,
+            suppressesAutomaticRead: ayuSettings.ghostSuppressesAutomaticChatReadReports(in: message.id.peerId)
         )
         
         return (data, updatingMessageMedia, infoSummaryData, appConfig, isMessageRead, messageViewsPrivacyTips, availableReactions, translationSettings, loggingSettings, notificationSoundList, accountPeer)
@@ -1007,7 +1080,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
                     break
                 }
             }
-            if !isPremiumSticker || chatPresentationInterfaceState.isPremium {
+            if !isPremiumSticker || chatPresentationInterfaceState.isPremium || context.ayuLocalEmojiEnabled(in: chatPresentationInterfaceState.chatLocation.peerId) {
                 actions.append(.action(ContextMenuActionItem(text: starStatus ? chatPresentationInterfaceState.strings.Stickers_RemoveFromFavorites : chatPresentationInterfaceState.strings.Stickers_AddToFavorites, icon: { theme in
                     return generateTintedImage(image: starStatus ? UIImage(bundleImageName: "Chat/Context Menu/Unfave") : UIImage(bundleImageName: "Chat/Context Menu/Fave"), color: theme.actionSheet.primaryTextColor)
                 }, action: { _, f in
@@ -1368,10 +1441,11 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
         }
         
         let isCopyProtected = chatPresentationInterfaceState.copyProtectionEnabled || message.isCopyProtected()
+        let ayuLocalCopy = messages.count == 1 && context.ayuMediaOptions.permitsLocalCopy(message)
         if !messageText.isEmpty || richMessageMarkdown != nil || (resourceAvailable && isImage) || diceEmoji != nil {
             if !isExpired {
                 if !isPoll {
-                    if !isCopyProtected {
+                    if !isCopyProtected || ayuLocalCopy {
                         actions.append(.action(ContextMenuActionItem(text: chatPresentationInterfaceState.strings.Conversation_ContextMenuCopy, icon: { theme in
                             return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.actionSheet.primaryTextColor)
                         }, action: { _, f in
@@ -2061,6 +2135,113 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
         default:
             isRegularChatSubject = false
         }
+        if data.showMessageDetails, isRegularChatSubject, messages.count == 1, !isAction, !isScheduled,
+           case .standard(.default) = chatPresentationInterfaceState.mode,
+           message.id.namespace == Namespaces.Message.Cloud, message.id.peerId.namespace != Namespaces.Peer.SecretChat,
+           !chatPresentationInterfaceState.isNotAccessible, !isCopyProtected,
+           !message.isEphemeral, !message.containsSecretMedia, !message.hasMediaViewTimer, message.minAutoremoveOrClearTimeout == nil,
+           !message.attributes.contains(where: { $0 is RestrictedContentMessageAttribute || $0 is MediaSpoilerMessageAttribute }),
+           !message.media.contains(where: { $0 is TelegramMediaPaidContent || $0 is TelegramMediaExpiredContent }),
+           messageNode?.item?.content.firstMessageAttributes.ayuFilterPlaceholder == nil {
+            actions.append(.action(ContextMenuActionItem(text: "Сведения о сообщении", icon: { theme in
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Info"), color: theme.actionSheet.primaryTextColor)
+            }, action: { c, _ in
+                c?.dismiss(completion: {
+                    let close = context.sharedContext.currentPresentationData.with { $0 }.strings.Common_Close
+                    controllerInteraction.presentController(textAlertController(context: context, title: "Сведения о сообщении",
+                        text: ayuMessageDetails(message, cachedRead: infoSummaryData.savedReadDate),
+                        actions: [TextAlertAction(type: .defaultAction, title: close, action: {})]), nil)
+                })
+            })))
+        }
+        if isRegularChatSubject, messages.count == 1, !isAction,
+           case .standard(.default) = chatPresentationInterfaceState.mode,
+           case let .peer(peerId) = chatPresentationInterfaceState.chatLocation,
+           chatPresentationInterfaceState.search == nil, !chatPresentationInterfaceState.isNotAccessible,
+           message.id.peerId == peerId, message.id.namespace == Namespaces.Message.Cloud,
+           message.ayuDeletedDate == nil, !message.isEphemeral,
+           !message.attributes.contains(where: { $0 is RestrictedContentMessageAttribute }),
+           messageNode?.item?.content.firstMessageAttributes.ayuFilterPlaceholder == nil,
+           let author = message.author as? TelegramUser, !author.isDeleted, author.accessHash != nil,
+           message.effectiveAuthor?.id == author.id {
+            let peer = chatPresentationInterfaceState.renderedPeer?.peer
+            let isGroupHistory: Bool
+            if let channel = peer as? TelegramChannel, case .group = channel.info {
+                isGroupHistory = channel.participationStatus == .member && !channel.isForumOrMonoForum
+            } else {
+                isGroupHistory = (peer as? TelegramGroup)?.membership == .Member
+            }
+            if isGroupHistory {
+                actions.append(.action(ContextMenuActionItem(text: "Сообщения автора", icon: { theme in
+                    return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Search"), color: theme.actionSheet.primaryTextColor)
+                }, action: { c, _ in
+                    c?.dismiss(completion: {
+                        guard let controller = interfaceInteraction.chatController() as? ChatControllerImpl,
+                              controller.presentationInterfaceState.chatLocation == .peer(id: peerId),
+                              controller.presentationInterfaceState.search == nil else {
+                            return
+                        }
+                        interfaceInteraction.beginMessageSearch(.member(author), "")
+                    })
+                })))
+            }
+        }
+        if isRegularChatSubject, !isEmbeddedMode, messages.count == 1, !isCopyProtected,
+           !chatPresentationInterfaceState.myCopyProtectionEnabled,
+           case .standard(.default) = chatPresentationInterfaceState.mode,
+           let peerId = chatPresentationInterfaceState.chatLocation.peerId, peerId == context.account.peerId,
+           chatPresentationInterfaceState.chatLocation.threadId.map({ $0 == (message.threadId ?? peerId.toInt64()) }) ?? true,
+           AyuLocalSavedLabel.isEligible(message: message, accountPeerId: peerId) {
+            actions.append(.action(ContextMenuActionItem(text: "Локальная метка", icon: { theme in
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/NavigationSearchTagsIcon"), color: theme.actionSheet.primaryTextColor)
+            }, action: { c, _ in
+                c?.dismiss(completion: {
+                    let editor = ayuLocalSavedLabelEditor(context: context, messageId: message.id, existingLabel: "")
+                    controllerInteraction.navigationController()?.pushViewController(editor)
+                })
+            })))
+        }
+        if data.suppressesAutomaticRead, isRegularChatSubject, !isEmbeddedMode, messages.count == 1,
+           case .standard(.default) = chatPresentationInterfaceState.mode,
+           case let .peer(peerId) = chatPresentationInterfaceState.chatLocation,
+           message.id.peerId == peerId, message.id.namespace == Namespaces.Message.Cloud,
+           peerId != context.account.peerId, peerId.namespace != Namespaces.Peer.SecretChat,
+           message.flags.contains(.Incoming), !message.isEphemeral, !message.isSelfExpiring,
+           message.ayuDeletedDate == nil, !message.hasMediaViewTimer {
+            let canMarkRead: Bool
+            switch message.peers[peerId].map(EnginePeer.init) {
+            case .user?:
+                canMarkRead = true
+            case let .legacyGroup(group)?:
+                canMarkRead = group.membership == .Member
+            case let .channel(channel)?:
+                canMarkRead = channel.participationStatus == .member && !channel.isForumOrMonoForum
+            default:
+                canMarkRead = false
+            }
+            if canMarkRead {
+                actions.append(.action(ContextMenuActionItem(text: "Прочитать до этого сообщения", icon: { theme in
+                    return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/MarkAsRead"), color: theme.actionSheet.primaryTextColor)
+                }, action: { _, finish in
+                    finish(.default)
+                    let _ = context.engine.messages.applyMaxReadIndexInteractively(index: message.index).startStandalone()
+                })))
+            }
+        }
+        if isRegularChatSubject, !isEmbeddedMode, messages.count == 1,
+           let peerId = chatPresentationInterfaceState.chatLocation.ayuFilterPeerId,
+           message.id.peerId == peerId, message.id.namespace == Namespaces.Message.Cloud,
+           !isCopyProtected, !chatPresentationInterfaceState.myCopyProtectionEnabled,
+           message.ayuDeletedDate != nil, !message.isEphemeral, message.minAutoremoveOrClearTimeout == nil,
+           !message.attributes.contains(where: { $0 is RestrictedContentMessageAttribute }) {
+            actions.append(.action(ContextMenuActionItem(text: "Архив удалённых", icon: { theme in
+                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Search"), color: theme.actionSheet.primaryTextColor)
+            }, action: { c, _ in
+                c?.dismiss(completion: {
+                    controllerInteraction.navigationController()?.pushViewController(ayuDeletedMessagesController(context: context, peerId: peerId))
+                })
+            })))
+        }
         if isRegularChatSubject, !isEmbeddedMode, messages.count == 1,
            case let .peer(peerId) = chatPresentationInterfaceState.chatLocation,
            message.id.peerId == peerId, message.id.namespace == Namespaces.Message.Cloud,
@@ -2090,7 +2271,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
                     return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Edit"), color: theme.actionSheet.primaryTextColor)
                 }, action: { c, _ in
                     c?.dismiss(completion: {
-                        let controller = ayuNewChatMessageFilterController(context: context, peerId: peerId.toInt64(), text: message.text)
+                        let controller = ayuNewMessageFilterController(context: context, peerId: peerId.toInt64(), text: message.text)
                         controllerInteraction.navigationController()?.pushViewController(controller)
                     })
                 })))
@@ -2294,6 +2475,17 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
             }), false), at: 0)
         }
         
+        // A saved date never starts a fresh request after the normal reporting
+        // window. The standard read report keeps precedence while available.
+        if messages.count == 1, !isScheduled, !canViewStats, isMessageRead,
+           let timestamp = infoSummaryData.savedReadDate, let peer = message.peers[message.id.peerId] {
+            let saved = MessageReadStats.ayuCached(peer: EnginePeer(peer), timestamp: timestamp)
+            actions.insert(.custom(ChatReadReportContextItem(context: context, message: message, hasReadReports: true, info: nil, stats: saved, action: nil), false), at: 0)
+        }
+        if messages.count == 1, !isScheduled, let timestamp = infoSummaryData.lastIncomingDate {
+            let empty = MessageReadStats(reactionCount: 0, peers: [], readTimestamps: [:])
+            actions.insert(.custom(ChatReadReportContextItem(context: context, message: message, hasReadReports: false, info: .lastIncoming(timestamp), stats: empty, action: nil), false), at: 0)
+        }
         if let peer = message.peers[message.id.peerId], (canViewStats || reactionCount != 0) {
             var hasReadReports = false
             if let channel = peer as? TelegramChannel {
@@ -3430,6 +3622,7 @@ final class ChatReadReportContextItem: ContextMenuCustomItem {
     /// A row about the message itself rather than about who read it or reacted to it.
     enum Info {
         case edited
+        case lastIncoming(Int32)
         /// Bubble mode off: when the message was sent, since only the first message of a run shows its time.
         case sent
         /// Bubble mode off: who signed a post, since its header shows just the time.
@@ -3533,7 +3726,7 @@ private final class ChatReadReportContextItemNode: ASDisplayNode, ContextMenuCus
                 } else {
                     self.iconNode.image = generateTintedImage(image: UIImage(bundleImageName: "Chat/Message/MenuEditIcon"), color: presentationData.theme.contextMenu.primaryColor)
                 }
-            case .sent:
+            case .sent, .lastIncoming:
                 self.iconNode.image = generateScaledImage(image: generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Time"), color: presentationData.theme.contextMenu.primaryColor), size: CGSize(width: 20.0, height: 20.0), opaque: false)
             case .author:
                 self.iconNode.image = generateScaledImage(image: generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/User"), color: presentationData.theme.contextMenu.primaryColor), size: CGSize(width: 20.0, height: 20.0), opaque: false)
@@ -3576,7 +3769,7 @@ private final class ChatReadReportContextItemNode: ASDisplayNode, ContextMenuCus
         
         var isBubblelessInfoRow = false
         switch item.info {
-        case .sent, .author:
+        case .sent, .author, .lastIncoming:
             // The bubble-free info rows offer no reaction tips.
             isBubblelessInfoRow = true
         case .edited, nil:
@@ -3651,7 +3844,7 @@ private final class ChatReadReportContextItemNode: ASDisplayNode, ContextMenuCus
             })
         }
         
-        if self.item.info == nil {
+        if self.item.info == nil, item.stats?.ayuFromCache != true {
             item.context.account.viewTracker.updateReactionsForMessageIds(messageIds: [item.message.id], force: true)
         }
     }
@@ -3710,6 +3903,8 @@ private final class ChatReadReportContextItemNode: ASDisplayNode, ContextMenuCus
             return self.timestampText(editedTime, today: { strings.Chat_PrivateMessageEditTimestamp_TodayAt($0).string }, yesterday: { strings.Chat_PrivateMessageEditTimestamp_YesterdayAt($0).string }, date: { strings.Chat_PrivateMessageEditTimestamp_Date($0).string })
         case .sent:
             return self.sentTimestampText(self.item.message.timestamp)
+        case let .lastIncoming(timestamp):
+            return self.timestampText(timestamp, today: { "Входящее сегодня в " + $0 }, yesterday: { "Входящее вчера в " + $0 }, date: { "Входящее · " + $0 })
         case let .author(title):
             return title
         }
@@ -3817,7 +4012,7 @@ private final class ChatReadReportContextItemNode: ASDisplayNode, ContextMenuCus
                     }
                 )).string
                 
-                self.textNode.attributedText = NSAttributedString(string: dateText, font: Font.regular(floor(self.presentationData.listsFontSize.baseDisplaySize * 0.8)), textColor: self.presentationData.theme.contextMenu.primaryColor)
+                self.textNode.attributedText = NSAttributedString(string: currentStats.ayuFromCache ? "Локально · " + dateText : dateText, font: Font.regular(floor(self.presentationData.listsFontSize.baseDisplaySize * 0.8)), textColor: self.presentationData.theme.contextMenu.primaryColor)
             } else {
                 if reactionCount != 0 {
                     let text: String

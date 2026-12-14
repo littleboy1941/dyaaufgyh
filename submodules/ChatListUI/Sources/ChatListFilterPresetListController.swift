@@ -235,20 +235,33 @@ private struct ChatListFilterPresetListControllerState: Equatable {
     var revealedPreset: Int32? = nil
 }
 
-private func filtersWithAppliedOrder(filters: [(ChatListFilter, Int)], order: [Int32]?) -> [(ChatListFilter, Int)] {
-    let sortedFilters: [(ChatListFilter, Int)]
-    if let updatedFilterOrder = order {
-        var updatedFilters: [(ChatListFilter, Int)] = []
-        for id in updatedFilterOrder {
-            if let index = filters.firstIndex(where: { $0.0.id == id }) {
-                updatedFilters.append(filters[index])
-            }
+struct AyuFolderOrderDraft {
+    let original: [Int32]
+    let ids: [Int32]
+    let movedAllChats: Bool
+    let local: Bool
+
+    init(previous: AyuFolderOrderDraft?, initial: [Int32], reordered: [Int32], draggedId: Int32, local: Bool, limit: Int32?) {
+        self.original = previous?.original ?? initial
+        self.local = previous?.local ?? local
+        self.movedAllChats = draggedId == 0 || previous?.movedAllChats == true
+        var ids = reordered
+        if self.local, let index = ids.firstIndex(of: 0) {
+            // Moving a folder across a pinned tab must not change its local position.
+            let target = draggedId == 0 ? index : (initial.firstIndex(of: 0) ?? index)
+            ids.remove(at: index)
+            ids.insert(0, at: min(target, max(0, Int(limit ?? Int32.max)), ids.count))
         }
-        sortedFilters = updatedFilters
-    } else {
-        sortedFilters = filters
+        self.ids = ids
     }
-    return sortedFilters
+}
+
+private func filtersWithAppliedOrder(filters: [(ChatListFilter, Int)], order: [Int32]?) -> [(ChatListFilter, Int)] {
+    guard let order else { return filters }
+    let sorted = ayuServerFolderOrder(filters.map { $0.0 }, reorderedIds: order, keepAllChats: false)
+    return sorted.map { filter in
+        (filter, filters.first(where: { $0.0.id == filter.id })?.1 ?? 0)
+    }
 }
 
 private func chatListFilterPresetListControllerEntries(presentationData: PresentationData, state: ChatListFilterPresetListControllerState, filters: [(ChatListFilter, Int)], updatedFilterOrder: [Int32]?, suggestedFilters: [ChatListFeaturedFilter], displayTags: Bool, isPremium: Bool, limits: EngineConfiguration.UserLimits, premiumLimits: EngineConfiguration.UserLimits) -> [ChatListFilterPresetListEntry] {
@@ -340,12 +353,22 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
     var pushControllerImpl: ((ViewController) -> Void)?
     var presentControllerImpl: ((ViewController) -> Void)?
     
-    let filtersWithCountsSignal = context.engine.peers.updatedChatListFilters()
-    |> distinctUntilChanged
-    |> mapToSignal { filters -> Signal<[(ChatListFilter, Int)], NoError> in
-        return .single(filters.map { filter -> (ChatListFilter, Int) in
-            return (filter, 0)
-        })
+    let folderSettings = context.engine.data.subscribe(
+        TelegramEngine.EngineData.Item.Configuration.Ayu(),
+        TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
+        TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false)
+    )
+    |> map { settings, peer, limits -> (position: Int?, local: Bool, limit: Int32?) in
+        let limit = ayuChatListFolderLimit(isPremium: peer?.isPremium, position: settings.ayuAllChatsPosition, maxFolders: limits.maxFoldersCount)
+        let local = settings.ayuAllChatsPosition != nil || (settings.localPremium && peer?.isPremium == false)
+        return (settings.ayuAllChatsPosition, local, limit)
+    }
+    |> distinctUntilChanged(isEqual: { $0 == $1 })
+    let filtersWithCountsSignal = combineLatest(context.engine.peers.updatedChatListFilters() |> distinctUntilChanged, folderSettings)
+    |> map { filters, options -> [(ChatListFilter, Int)] in
+        guard !filters.isEmpty else { return [] }
+        let items = filters.map { ($0, 0, false) }
+        return ayuOrderedChatListFilterItems(items, position: options.position, folderLimit: options.limit).map { ($0.0, $0.1) }
     }
     
     let filtersWithCounts = Promise<[(ChatListFilter, Int)]>()
@@ -579,7 +602,8 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
     }
     |> distinctUntilChanged
 
-    let updatedFilterOrder = Promise<[Int32]?>(nil)
+    let updatedFilterOrder = Promise<AyuFolderOrderDraft?>(nil)
+    var previousOrder: AyuFolderOrderDraft?
 
     let preferences = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: ApplicationSpecificPreferencesKeys.chatListFilterSettings))
     
@@ -627,23 +651,10 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
                 let _ = (updatedFilterOrder.get()
                 |> take(1)
                 |> deliverOnMainQueue).startStandalone(next: { [weak updatedFilterOrder] updatedFilterOrderValue in
-                    if let updatedFilterOrderValue = updatedFilterOrderValue {
-                        let _ = (context.engine.peers.updateChatListFiltersInteractively { filters in
-                            var updatedFilters: [ChatListFilter] = []
-                            for id in updatedFilterOrderValue {
-                                if let index = filters.firstIndex(where: { $0.id == id }) {
-                                    updatedFilters.append(filters[index])
-                                }
-                            }
-                            for filter in filters {
-                                if !updatedFilters.contains(where: { $0.id == filter.id }) {
-                                    updatedFilters.append(filter)
-                                }
-                            }
-                            
-                            return updatedFilters
-                        }
-                        |> deliverOnMainQueue).start(next: { _ in
+                    previousOrder = nil
+                    if let draft = updatedFilterOrderValue {
+                        let _ = (ayuSaveFolderOrder(context: context, original: draft.original, visible: draft.original, reordered: draft.ids, movedAllChats: draft.movedAllChats, localDraft: draft.local)
+                        |> deliverOnMainQueue).startStandalone(completed: {
                             filtersWithCounts.set(filtersWithCountsSignal)
                             let _ = (filtersWithCounts.get()
                             |> take(1)
@@ -684,15 +695,13 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
         }
         
         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(presentationData.strings.ChatListFolderSettings_Title), leftNavigationButton: leftNavigationButton, rightNavigationButton: rightNavigationButton, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back), animateChanges: false)
-        let entries = chatListFilterPresetListControllerEntries(presentationData: presentationData, state: state, filters: filtersWithCountsValue, updatedFilterOrder: updatedFilterOrderValue, suggestedFilters: suggestedFilters, displayTags: displayTags, isPremium: isPremium, limits: limits, premiumLimits: premiumLimits)
+        let entries = chatListFilterPresetListControllerEntries(presentationData: presentationData, state: state, filters: filtersWithCountsValue, updatedFilterOrder: updatedFilterOrderValue?.ids, suggestedFilters: suggestedFilters, displayTags: displayTags, isPremium: isPremium, limits: limits, premiumLimits: premiumLimits)
         let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, ensureVisibleItemTag: focusOnItemTag, initialScrollToItem: scrollToTags ? ListViewScrollToItem(index: entries.count - 1, position: .center(.bottom), animated: true, curve: .Spring(duration: 0.4), directionHint: .Down) : nil, animateChanges: true)
         
         return (controllerState, (listState, arguments))
     }
     |> afterDisposed {
     }
-    
-    var previousOrder: [Int32]?
     
     let controller = ItemListController(context: context, state: signal)
     controller.isOpaqueWhenInOverlay = true
@@ -740,15 +749,14 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
 
         return combineLatest(
             updatedFilterOrder.get() |> take(1),
-            filtersWithCounts.get() |> take(1)
+            filtersWithCounts.get() |> take(1),
+            folderSettings |> take(1)
         )
-        |> mapToSignal { updatedFilterOrderValue, filtersWithCountsValue -> Signal<Bool, NoError> in
-            var filters = filtersWithAppliedOrder(filters: filtersWithCountsValue, order: updatedFilterOrderValue).map { $0.0 }
+        |> mapToSignal { updatedFilterOrderValue, filtersWithCountsValue, options -> Signal<Bool, NoError> in
+            var filters = filtersWithAppliedOrder(filters: filtersWithCountsValue, order: updatedFilterOrderValue?.ids).map { $0.0 }
             let initialOrder = filters.map { $0.id }
-            
-            if let index = filters.firstIndex(where: { $0.id == fromPreset.id }) {
-                filters.remove(at: index)
-            }
+            guard let index = filters.firstIndex(where: { $0.id == fromPreset.id }), referenceFilter?.id != fromPreset.id else { return .single(false) }
+            filters.remove(at: index)
             if let referenceFilter = referenceFilter {
                 var inserted = false
                 for i in 0 ..< filters.count {
@@ -771,8 +779,8 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
                 filters.append(fromPreset)
             }
             
-            let updatedOrder = filters.map { $0.id }
-            if initialOrder != updatedOrder {
+            let updatedOrder = AyuFolderOrderDraft(previous: updatedFilterOrderValue, initial: initialOrder, reordered: filters.map { $0.id }, draggedId: fromPreset.id, local: options.local, limit: options.limit)
+            if initialOrder != updatedOrder.ids {
                 updatedFilterOrder.set(.single(updatedOrder))
                 return .single(true)
             } else {
@@ -783,11 +791,10 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
     controller.setReorderCompleted({ (entries: [ChatListFilterPresetListEntry]) -> Void in
         let _ = (combineLatest(
             updatedFilterOrder.get() |> take(1),
-            context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
+            folderSettings |> take(1)
         )
-        |> deliverOnMainQueue).start(next: { order, peer in
-            let isPremium = peer?.isPremium ?? false
-            if !isPremium, let order = order, order.first != 0 {
+        |> deliverOnMainQueue).start(next: { order, options in
+            if !options.local, options.limit != nil, let order, order.ids.first != 0 {
                 updatedFilterOrder.set(.single(previousOrder))
 
                 let presentationData = context.sharedContext.currentPresentationData.with { $0 }

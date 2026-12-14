@@ -6,6 +6,7 @@ import TelegramCore
 import AccountContext
 import TranslateUI
 import ProfileModel
+import SettingsUI
 
 /// Opening the chat: Message, Search in the chat, Change Wallpaper, Translate (report I §1, §3; today's
 /// `performButtonAction(.message)`, `openChatWithMessageSearch`, `openChatForThemeChange`, the Translate item and
@@ -27,6 +28,10 @@ final class ProfileMessagingHandler: ProfileActionHandler {
             self.openChat(changeColors: false)
         case .searchInChat:
             self.openChatWithMessageSearch()
+        case .openDeletedMessageArchive:
+            if let peerId = self.environment.ayuDeletedMessageArchivePeerId {
+                self.environment.push(ayuDeletedMessagesController(context: self.environment.context, peerId: peerId))
+            }
         case .changeWallpaper:
             self.openChat(changeColors: true)
         case .translateChat:

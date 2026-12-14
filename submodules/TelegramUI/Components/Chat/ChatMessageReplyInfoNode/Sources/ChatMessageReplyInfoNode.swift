@@ -242,6 +242,9 @@ public class ChatMessageReplyInfoNode: ASDisplayNode {
                 }
             }
             
+            if let appearance = arguments.associatedData.ayuOwnReplyAppearance, let user = author as? TelegramUser {
+                author = appearance.displayAuthor(user, accountPeerId: arguments.context.account.peerId)
+            }
             var giftEmojiFileId: Int64?
             switch author?.nameColor {
             case let .preset(nameColor):

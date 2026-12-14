@@ -54,6 +54,13 @@ struct ChatTopVisibleMessageRange: Equatable {
 private let historyMessageCount: Int = 44
 private let ayuFilterCompilationQueue = Queue(name: "AyuMessageFilters", qos: .userInitiated)
 
+extension ChatHistoryEntry {
+    var isAyuArchiveEntry: Bool {
+        if case .AyuArchiveEntry = self { return true }
+        return false
+    }
+}
+
 enum ChatHistoryViewScrollPosition {
     case unread(index: MessageIndex)
     case positionRestoration(index: MessageIndex, relativeOffset: CGFloat)
@@ -243,6 +250,33 @@ extension ListMessageItemInteraction {
     }
 }
 
+// Build the bubble from a display copy so its media nodes, reply previews and inline
+// buttons cannot outlive the filtered text. History and pagination keep the original.
+private func ayuBubbleMessage(_ message: EngineRawMessage, attributes: ChatMessageEntryAttributes, showCaption: Bool = true) -> EngineRawMessage {
+    guard let placeholder = attributes.ayuFilterPlaceholder else {
+        return message
+    }
+    return message.withUpdatedText(showCaption ? placeholder : "")
+        .withUpdatedMedia([])
+        .withUpdatedAttributes([])
+        .withUpdatedForwardInfo(nil)
+}
+
+// Keep every album id for scrolling, selection and read state. A group with
+// multiple captions loses its caption in ChatMessageBubbleItemNode.
+private func ayuAlbumContent(_ messages: [(EngineRawMessage, Bool, ChatHistoryMessageSelection, ChatMessageEntryAttributes, EngineMessageHistoryEntryLocation?)]) -> ChatMessageItemContent {
+    guard messages.contains(where: { $0.3.ayuFilterPlaceholder != nil }) else {
+        return .group(messages: messages)
+    }
+    var showCaption = !messages.contains { $0.3.ayuFilterPlaceholder == nil && !$0.0.text.isEmpty }
+    var display = messages
+    for i in messages.indices where messages[i].3.ayuFilterPlaceholder != nil {
+        display[i].0 = ayuBubbleMessage(messages[i].0, attributes: messages[i].3, showCaption: showCaption)
+        showCaption = false
+    }
+    return .group(messages: display)
+}
+
 private func mappedInsertEntries(context: AccountContext, chatLocation: ChatLocation, associatedData: ChatMessageItemAssociatedData, controllerInteraction: ChatControllerInteraction, mode: ChatHistoryListMode, lastHeaderId: Int64, isSavedMusic: Bool, canReorder: Bool, richMessageQueueId: EngineMessage.Id?, entries: [ChatHistoryViewTransitionInsertEntry], systemStyle: ItemListSystemStyle) -> [ChatHistoryListViewInsertItem] {
     var disableFloatingDateHeaders = false
     if case .customChatContents = chatLocation {
@@ -255,6 +289,7 @@ private func mappedInsertEntries(context: AccountContext, chatLocation: ChatLoca
                 let item: ListViewItem
                 switch mode {
                     case .bubbles:
+                        let message = ayuBubbleMessage(message, attributes: attributes)
                         item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .message(message: message, read: read, selection: selection, attributes: attributes, location: location), disableDate: disableFloatingDateHeaders || message.timestamp < 10)
                     case let .list(_, _, displayHeaders, hintLinks, isGlobalSearch, _):
                         let displayHeader: Bool
@@ -273,7 +308,7 @@ private func mappedInsertEntries(context: AccountContext, chatLocation: ChatLoca
                 let item: ListViewItem
                 switch mode {
                     case .bubbles:
-                        item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .group(messages: messages), disableDate: disableFloatingDateHeaders)
+                        item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: ayuAlbumContent(messages), disableDate: disableFloatingDateHeaders)
                     case .list:
                         assertionFailure()
                         item = ListMessageItem(presentationData: presentationData, systemStyle: systemStyle, context: context, chatLocation: chatLocation, interaction: ListMessageItemInteraction(controllerInteraction: controllerInteraction), message: messages[0].0, selection: .none, displayHeader: false)
@@ -283,6 +318,9 @@ private func mappedInsertEntries(context: AccountContext, chatLocation: ChatLoca
                 return ChatHistoryListViewInsertItem(index: entry.index, previousIndex: entry.previousIndex, stableId: entry.entry.stableId, item: ChatUnreadItem(index: entry.entry.index, presentationData: presentationData, controllerInteraction: controllerInteraction, context: context), directionHint: entry.directionHint)
             case let .ReplyCountEntry(_, isComments, count, presentationData):
                 return ChatHistoryListViewInsertItem(index: entry.index, previousIndex: entry.previousIndex, stableId: entry.entry.stableId, item: ChatReplyCountItem(index: entry.entry.index, isComments: isComments, count: count, presentationData: presentationData, context: context, controllerInteraction: controllerInteraction), directionHint: entry.directionHint)
+            case let .AyuArchiveEntry(row, presentationData):
+                let item = AyuChatArchiveItem(row: row, threadId: chatLocation.threadId, presentationData: presentationData, context: context, controllerInteraction: controllerInteraction, showSeconds: associatedData.ayuShowMessageSeconds, appearance: associatedData.ayuDeletedAppearance)
+                return ChatHistoryListViewInsertItem(index: entry.index, previousIndex: entry.previousIndex, stableId: entry.entry.stableId, item: item, directionHint: entry.directionHint)
             case let .ChatInfoEntry(data, presentationData):
                 let item: ListViewItem
                 switch data {
@@ -310,6 +348,7 @@ private func mappedUpdateEntries(context: AccountContext, chatLocation: ChatLoca
                 let item: ListViewItem
                 switch mode {
                     case .bubbles:
+                        let message = ayuBubbleMessage(message, attributes: attributes)
                         item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .message(message: message, read: read, selection: selection, attributes: attributes, location: location), disableDate: disableFloatingDateHeaders || message.timestamp < 10)
                     case let .list(_, _, displayHeaders, hintLinks, isGlobalSearch, _):
                         let displayHeader: Bool
@@ -328,7 +367,7 @@ private func mappedUpdateEntries(context: AccountContext, chatLocation: ChatLoca
                 let item: ListViewItem
                 switch mode {
                     case .bubbles:
-                        item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: .group(messages: messages), disableDate: disableFloatingDateHeaders)
+                        item = ChatMessageItemImpl(presentationData: presentationData, context: context, chatLocation: chatLocation, associatedData: associatedData, controllerInteraction: controllerInteraction, content: ayuAlbumContent(messages), disableDate: disableFloatingDateHeaders)
                     case .list:
                         assertionFailure()
                         item = ListMessageItem(presentationData: presentationData, systemStyle: systemStyle, context: context, chatLocation: chatLocation, interaction: ListMessageItemInteraction(controllerInteraction: controllerInteraction), message: messages[0].0, selection: .none, displayHeader: false)
@@ -338,6 +377,9 @@ private func mappedUpdateEntries(context: AccountContext, chatLocation: ChatLoca
                 return ChatHistoryListViewUpdateItem(index: entry.index, previousIndex: entry.previousIndex, stableId: entry.entry.stableId, item: ChatUnreadItem(index: entry.entry.index, presentationData: presentationData, controllerInteraction: controllerInteraction, context: context), directionHint: entry.directionHint)
             case let .ReplyCountEntry(_, isComments, count, presentationData):
                 return ChatHistoryListViewUpdateItem(index: entry.index, previousIndex: entry.previousIndex, stableId: entry.entry.stableId, item: ChatReplyCountItem(index: entry.entry.index, isComments: isComments, count: count, presentationData: presentationData, context: context, controllerInteraction: controllerInteraction), directionHint: entry.directionHint)
+            case let .AyuArchiveEntry(row, presentationData):
+                let item = AyuChatArchiveItem(row: row, threadId: chatLocation.threadId, presentationData: presentationData, context: context, controllerInteraction: controllerInteraction, showSeconds: associatedData.ayuShowMessageSeconds, appearance: associatedData.ayuDeletedAppearance)
+                return ChatHistoryListViewUpdateItem(index: entry.index, previousIndex: entry.previousIndex, stableId: entry.entry.stableId, item: item, directionHint: entry.directionHint)
             case let .ChatInfoEntry(data, presentationData):
                 let item: ListViewItem
                 switch data {
@@ -397,7 +439,10 @@ private func extractAssociatedData(
     showSensitiveContent: Bool,
     isSuspiciousPeer: Bool,
     accountCountry: String?,
-    ayuShowMessageSeconds: Bool
+    ayuShowMessageSeconds: Bool,
+    ayuShowForwardsCount: Bool,
+    ayuDeletedAppearance: AyuDeletedAppearance,
+    ayuOwnReplyAppearance: AyuOwnReplyAppearance?
 ) -> ChatMessageItemAssociatedData {
     var automaticDownloadPeerId: EnginePeer.Id?
     var automaticMediaDownloadPeerType: MediaAutoDownloadPeerType = .channel
@@ -458,7 +503,7 @@ private func extractAssociatedData(
         automaticDownloadPeerId = message.peerId
     }
     
-    return ChatMessageItemAssociatedData(automaticDownloadPeerType: automaticMediaDownloadPeerType, automaticDownloadPeerId: automaticDownloadPeerId, automaticDownloadNetworkType: automaticDownloadNetworkType, preferredStoryHighQuality: preferredStoryHighQuality, isRecentActions: false, subject: subject, contactsPeerIds: contactsPeerIds, channelDiscussionGroup: channelDiscussionGroup, animatedEmojiStickers: animatedEmojiStickers, additionalAnimatedEmojiStickers: additionalAnimatedEmojiStickers, premiumGiftStickers: premiumGiftStickers, tonGiftStickers: tonGiftStickers, currentlyPlayingMessageId: currentlyPlayingMessageId, isCopyProtectionEnabled: isCopyProtectionEnabled, availableReactions: availableReactions, availableMessageEffects: availableMessageEffects, savedMessageTags: savedMessageTags, defaultReaction: defaultReaction, areStarReactionsEnabled: areStarReactionsEnabled, isPremium: isPremium, accountPeer: accountPeer, alwaysDisplayTranscribeButton: alwaysDisplayTranscribeButton, topicAuthorId: topicAuthorId, hasBots: hasBots, translateToLanguage: translateToLanguage, maxReadStoryId: maxReadStoryId, recommendedChannels: recommendedChannels, audioTranscriptionTrial: audioTranscriptionTrial, chatThemes: chatThemes, deviceContactsNumbers: deviceContactsNumbers, isInline: isInline, showSensitiveContent: showSensitiveContent, isSuspiciousPeer: isSuspiciousPeer, accountCountry: accountCountry, isParticipant: isParticipant, invitedOn: invitedOn, ayuShowMessageSeconds: ayuShowMessageSeconds)
+    return ChatMessageItemAssociatedData(automaticDownloadPeerType: automaticMediaDownloadPeerType, automaticDownloadPeerId: automaticDownloadPeerId, automaticDownloadNetworkType: automaticDownloadNetworkType, preferredStoryHighQuality: preferredStoryHighQuality, isRecentActions: false, subject: subject, contactsPeerIds: contactsPeerIds, channelDiscussionGroup: channelDiscussionGroup, animatedEmojiStickers: animatedEmojiStickers, additionalAnimatedEmojiStickers: additionalAnimatedEmojiStickers, premiumGiftStickers: premiumGiftStickers, tonGiftStickers: tonGiftStickers, currentlyPlayingMessageId: currentlyPlayingMessageId, isCopyProtectionEnabled: isCopyProtectionEnabled, availableReactions: availableReactions, availableMessageEffects: availableMessageEffects, savedMessageTags: savedMessageTags, defaultReaction: defaultReaction, areStarReactionsEnabled: areStarReactionsEnabled, isPremium: isPremium, accountPeer: accountPeer, alwaysDisplayTranscribeButton: alwaysDisplayTranscribeButton, topicAuthorId: topicAuthorId, hasBots: hasBots, translateToLanguage: translateToLanguage, maxReadStoryId: maxReadStoryId, recommendedChannels: recommendedChannels, audioTranscriptionTrial: audioTranscriptionTrial, chatThemes: chatThemes, deviceContactsNumbers: deviceContactsNumbers, isInline: isInline, showSensitiveContent: showSensitiveContent, isSuspiciousPeer: isSuspiciousPeer, accountCountry: accountCountry, isParticipant: isParticipant, invitedOn: invitedOn, ayuShowMessageSeconds: ayuShowMessageSeconds, ayuShowForwardsCount: ayuShowForwardsCount, ayuDeletedAppearance: ayuDeletedAppearance, ayuOwnReplyAppearance: ayuOwnReplyAppearance)
 }
 
 private extension ChatHistoryLocationInput {
@@ -540,6 +585,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     private(set) var tag: HistoryViewInputTag?
     private let controllerInteraction: ChatControllerInteraction
     private let selectedMessages: Signal<Set<MessageId>?, NoError>
+    private let ayuChatState: Signal<ChatPresentationInterfaceState, NoError>?
     var messageTransitionNode: () -> ChatMessageTransitionNodeImpl?
     private let mode: ChatHistoryListMode
     
@@ -547,6 +593,17 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     var areContentAnimationsEnabled: Bool = false
     
     private var historyView: ChatHistoryView?
+    func containsAyuArchiveRow(_ row: AyuChatArchiveRow) -> Bool {
+        // A disappearing cell can still finish a tap while the new transaction
+        // is being applied. historyView still refers to the previous list then.
+        guard let view = self.listedHistoryView, self.chatLocation.ayuFilterPeerId == row.index.id.peerId,
+              self.chatLocation.threadId == nil || self.chatLocation.threadId == row.threadId else { return false }
+        return view.filteredEntries.contains { entry in
+            guard case let .AyuArchiveEntry(current, _) = entry else { return false }
+            return current == row
+        }
+    }
+
     public var originalHistoryView: MessageHistoryView? {
         return self.historyView?.originalView
     }
@@ -954,7 +1011,13 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     // Bubble-free mode: the input panel the "next channel" island was handed to; the panel owns the island.
     private weak var overscrollIslandPanel: ChatInputPanelNode?
     var nextChannelToRead: (peer: EnginePeer, threadData: (id: Int64, data: MessageHistoryThreadData)?, unreadCount: Int, location: TelegramEngine.NextUnreadChannelLocation)?
-    var offerNextChannelToRead: Bool = false
+    private let ayuChannelSwipeDisposable = MetaDisposable()
+    private var ayuDisableChannelSwipe = false
+    private var canOfferNextChannel = false
+    var offerNextChannelToRead: Bool {
+        get { return self.canOfferNextChannel && !self.ayuDisableChannelSwipe }
+        set { self.canOfferNextChannel = newValue }
+    }
     var nextChannelToReadDisplayName: Bool = false
     private var currentOverscrollExpandProgress: CGFloat = 0.0 {
         didSet {
@@ -1020,7 +1083,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     
     private let clientId: Atomic<Int32>
     
-    private var translationLang: (fromLang: String?, toLang: String)?
+    private var translationLang: (fromLang: String?, toLang: String, onDeviceOnly: Bool)?
     
     private var allowDustEffect: Bool = true
     private var dustEffectLayer: DustEffectLayer?
@@ -1074,6 +1137,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         rotated: Bool = false,
         forcesCoreListBackend: Bool = false,
         isChatPreview: Bool,
+        ayuChatState: Signal<ChatPresentationInterfaceState, NoError>? = nil,
         messageTransitionNode: @escaping () -> ChatMessageTransitionNodeImpl?
     ) {
         self.initTimestamp = CFAbsoluteTimeGetCurrent()
@@ -1092,6 +1156,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         self.tag = tag
         self.controllerInteraction = controllerInteraction
         self.selectedMessages = selectedMessages
+        self.ayuChatState = ayuChatState
         self.messageTransitionNode = messageTransitionNode
         self.mode = mode
         
@@ -1227,6 +1292,12 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         self.listView = ChatHistoryListNodeImpl.makeListView(rotated: rotated, useCoreListBackend: useCoreListBackend, scrollTrace: context.sharedContext.immediateExperimentalUISettings.coreListScrollTrace)
 
         super.init()
+        self.ayuChannelSwipeDisposable.set((context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> map { $0.disableNextChannelSwipe }
+        |> distinctUntilChanged
+        |> deliverOnMainQueue).startStrict(next: { [weak self] disabled in
+            self?.ayuDisableChannelSwipe = disabled
+        }))
         
         // Force-load this node's view in the initializer. ChatHistoryListNodeImpl used to *be* the
         // ListViewImpl, whose view was loaded eagerly during init, so `self.isNodeLoaded` was always
@@ -1293,7 +1364,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         }
         self.translationProcessingManager.process = { [weak self, weak context] messageIds in
             if let context, let translationLang = self?.translationLang {
-                let _ = translateMessageIds(context: context, messageIds: Array(messageIds.map(\.messageId)), fromLang: translationLang.fromLang, toLang: translationLang.toLang).startStandalone()
+                let _ = translateMessageIds(context: context, messageIds: Array(messageIds.map(\.messageId)), fromLang: translationLang.fromLang, toLang: translationLang.toLang, onDeviceOnly: translationLang.onDeviceOnly).startStandalone()
             }
         }
         self.factCheckProcessingManager.process = { [weak context] messageIds in
@@ -1563,6 +1634,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     }
     
     deinit {
+        self.ayuChannelSwipeDisposable.dispose()
         self.historyDisposable.dispose()
         self.readHistoryDisposable.dispose()
         self.interactiveReadActionDisposable?.dispose()
@@ -1793,7 +1865,8 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
 
         let currentViewVersion = self.currentViewVersion
         
-        var historyViewUpdate: Signal<(ChatHistoryViewUpdate, Int, ChatHistoryLocationInput?, ClosedRange<Int32>?, Set<MessageId>), NoError>
+        typealias HistoryUpdate = (ChatHistoryViewUpdate, Int, ChatHistoryLocationInput?, ClosedRange<Int32>?, Set<MessageId>)
+        var historyViewUpdate: Signal<HistoryUpdate, NoError>
         var isFirstTime = true
         var isSavedMusic = false
         var canReorder = false
@@ -2121,9 +2194,9 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
             self.justSentTextMessagePromise.get()
         )
         
-        let translationState: Signal<ChatTranslationState?, NoError>
+        let translationState: Signal<AyuChatTranslation?, NoError>
         if let peerId = chatLocation.peerId, peerId.namespace != Namespaces.Peer.SecretChat && peerId != context.account.peerId && subject != .scheduledMessages {
-            translationState = chatTranslationState(context: context, peerId: peerId, threadId: self.chatLocation.threadId)
+            translationState = ayuChatTranslation(context: context, peerId: peerId, threadId: self.chatLocation.threadId)
         } else {
             translationState = .single(nil)
         }
@@ -2146,26 +2219,58 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         default:
             isRegularChatSubject = false
         }
-        if case .bubbles = mode, case let .peer(peerId) = chatLocation, tag == nil, isRegularChatSubject {
+        if case .bubbles = mode, let peerId = chatLocation.ayuFilterPeerId, tag == nil, isRegularChatSubject {
             ayuMessageFilters = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.AyuFilters())
             |> distinctUntilChanged
             |> deliverOn(ayuFilterCompilationQueue)
             |> map { filters in
-                return filters.rules.isEmpty ? nil : AyuMessageFilterMatcher(filters: filters, peerId: peerId.toInt64())
+                return filters.hasEnabledRules ? AyuMessageFilterMatcher(filters: filters, peerId: peerId.toInt64()) : nil
             }
         } else {
             ayuMessageFilters = .single(nil)
         }
         let hasAdMessagesContext = self.adMessagesContext != nil
-        let ayuDisplaySettings = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
-        |> map { settings in
-            (showMessageSeconds: settings.showMessageSeconds, hideSponsoredMessages: hasAdMessagesContext && settings.disableAds)
+        let accountPeerId = context.account.peerId
+        let ayuArchiveRows: Signal<[AyuChatArchiveRow], NoError>
+        if case .default = source, case .bubbles = mode, rotated, tag == nil, isRegularChatSubject,
+           let peerId = chatLocation.ayuFilterPeerId, peerId != accountPeerId, let state = self.ayuChatState {
+            // Observe only the visibility decision. Editing the input text must
+            // not re-read the archive, and a preview can open without a new node.
+            let allowed = state
+            |> map { $0.ayuAllowsArchiveRows(accountPeerId: accountPeerId, location: chatLocation) }
+            |> distinctUntilChanged
+            let active = context.sharedContext.activeAccountContexts
+            |> map { $0.primary === context }
+            |> distinctUntilChanged
+            let visibleRows = combineLatest(allowed, active)
+            |> mapToSignal { allowed, active -> Signal<[AyuChatArchiveRow], NoError> in
+                guard allowed && active else { return .single([]) }
+                return context.engine.ayuChatArchiveRows(peerId: peerId, threadId: chatLocation.threadId)
+            }
+            // A large local archive must never delay opening the live conversation.
+            ayuArchiveRows = .single([])
+            |> then(visibleRows)
+            |> distinctUntilChanged
+        } else {
+            ayuArchiveRows = .single([])
+        }
+        let ayuIsSavedChat = chatLocation.peerId == accountPeerId
+        let ayuDisplaySettings = context.engine.data.subscribe(
+            TelegramEngine.EngineData.Item.Configuration.Ayu(),
+            TelegramEngine.EngineData.Item.Peer.Peer(id: accountPeerId)
+        )
+        |> map { settings, owner in
+            return (showMessageSeconds: settings.showMessageSeconds,
+                    deletedAppearance: settings.deletedAppearance,
+                    hideSponsoredMessages: hasAdMessagesContext && settings.disableAds,
+                    replyAppearance: settings.ayuOwnReplyAppearance(for: accountPeerId, isPremium: owner?.isPremium),
+                    savedReactions: ayuIsSavedChat ? settings.ayuSavedReactions(for: accountPeerId, isPremium: owner?.isPremium) : nil)
         }
         |> distinctUntilChanged(isEqual: { $0 == $1 })
         let chatContentSettings = combineLatest(
             self.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ContentSettings()),
-            ayuMessageFilters,
-            ayuDisplaySettings
+            ayuDisplaySettings,
+            ayuArchiveRows
         )
         
         let maxReadStoryId: Signal<Int32?, NoError>
@@ -2202,21 +2307,9 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         
         let premiumConfiguration = PremiumConfiguration.with(appConfiguration: self.context.currentAppConfiguration.with { $0 })
         
-        let preferredStoryHighQuality: Signal<Bool, NoError> = combineLatest(
-            context.sharedContext.automaticMediaDownloadSettings
-            |> map { settings in
-                return settings.highQualityStories
-            }
-            |> distinctUntilChanged,
-            context.engine.data.subscribe(
-                TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
-            )
+        let preferredStoryHighQuality = context.engine.ayuPreferHighQualityStories(
+            enabled: context.sharedContext.automaticMediaDownloadSettings |> map { $0.highQualityStories }
         )
-        |> map { setting, peer -> Bool in
-            let isPremium = peer?.isPremium ?? false
-            return setting && isPremium
-        }
-        |> distinctUntilChanged
         
         let stopHistoryViewUpdates: Signal<Bool, NoError>
         if let peerId = chatLocation.peerId, (chatLocation.threadId == EngineMessage.newTopicThreadId || chatLocation.threadId == nil) {
@@ -2244,12 +2337,63 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                 return historyViewUpdateValue
             }
         }
+        let historyWithBlockedAuthors: Signal<(HistoryUpdate, Set<PeerId>), NoError>
+        if case .bubbles = mode, let peerId = chatLocation.ayuFilterPeerId, tag == nil, isRegularChatSubject,
+           peerId.namespace == Namespaces.Peer.CloudGroup || peerId.namespace == Namespaces.Peer.CloudChannel {
+            let hidesBlockedUsers = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+            |> map { $0.hideMessagesFromBlockedUsers }
+            |> distinctUntilChanged
+            historyWithBlockedAuthors = combineLatest(historyViewUpdate, hidesBlockedUsers)
+            |> mapToSignal { update, hidesBlockedUsers -> Signal<(HistoryUpdate, Set<PeerId>), NoError> in
+                guard hidesBlockedUsers, case let .HistoryView(view, type, _, _, _, _, _) = update.0 else {
+                    return .single((update, []))
+                }
+                if case .Generic(.FillHole) = type {
+                    return .single((update, []))
+                }
+                let authorIds = Set(view.entries.compactMap { ayuBlockedMessageAuthor($0.message, chatPeerId: peerId) })
+                if authorIds.isEmpty {
+                    return .single((update, []))
+                }
+                let dataItems = authorIds.map { TelegramEngine.EngineData.Item.Peer.IsBlocked(id: $0) }
+                return context.engine.data.subscribe(EngineDataMap(dataItems))
+                |> map { states in
+                    return Set(states.compactMap { id, state in state.knownValue == true ? id : nil })
+                }
+                |> distinctUntilChanged
+                |> map { (update, $0) }
+            }
+        } else {
+            historyWithBlockedAuthors = historyViewUpdate |> map { ($0, []) }
+        }
+
+        // Only the two edges of an untagged chat window can cut an album in
+        // half. Subscribe to their local groups together with this exact view.
+        typealias AyuHistoryWindow = (HistoryUpdate, Set<PeerId>, AyuMessageFilterMatcher?, [MessageId: [EngineMessage]])
+        let historyWindows = combineLatest(historyWithBlockedAuthors, ayuMessageFilters)
+        |> mapToSignal { history, matcher -> Signal<AyuHistoryWindow, NoError> in
+            let (update, authors) = history
+            guard let matcher, case let .HistoryView(view, type, _, _, _, _, _) = update.0 else {
+                return .single((update, authors, matcher, [:]))
+            }
+            if case .Generic(.FillHole) = type {
+                return .single((update, authors, matcher, [:]))
+            }
+            let edges = [view.entries.first, view.entries.last].compactMap { entry -> EngineMessage? in
+                guard let message = entry?.message, message.groupingKey != nil else {
+                    return nil
+                }
+                return EngineMessage(message)
+            }
+            return ayuLocalMessageAlbums(account: context.account, messages: edges)
+            |> map { (update, authors, matcher, $0) }
+        }
                 
         let startTime = CFAbsoluteTimeGetCurrent()
         var measure_isFirstTime = true
         let messageViewQueue = Queue.mainQueue()
         let historyViewTransitionDisposable = (combineLatest(queue: messageViewQueue,
-            historyViewUpdate |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_historyViewUpdate"),
+            historyWindows |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_historyViewUpdate"),
             self.chatPresentationDataPromise.get() |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_chatPresentationData"),
             selectedMessages |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_selectedMessages"),
             updatingMedia |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_updatingMedia"),
@@ -2275,8 +2419,9 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
             chatThemes |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_chatThemes"),
             deviceContactsNumbers |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_deviceContactsNumbers"),
             chatContentSettings |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_contentSettings")
-        ) |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_firstChatHistoryTransition")).startStrict(next: { [weak self] update, chatPresentationData, selectedMessages, updatingMedia, networkType, preferredStoryHighQuality, animatedEmojiAndGiftStickers, additionalAnimatedEmojiStickers, customChannelDiscussionReadState, customThreadOutgoingReadState, availableReactions, availableMessageEffects, savedMessageTags, defaultReaction, accountPeer, accountCountry, suggestAudioTranscription, promises, topicAuthorId, translationState, maxReadStoryId, recommendedChannels, audioTranscriptionTrial, chatThemes, deviceContactsNumbers, chatContentSettings in
-            let (contentSettings, ayuMessageFilters, ayuDisplaySettings) = chatContentSettings
+        ) |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_firstChatHistoryTransition")).startStrict(next: { [weak self] window, chatPresentationData, selectedMessages, updatingMedia, networkType, preferredStoryHighQuality, animatedEmojiAndGiftStickers, additionalAnimatedEmojiStickers, customChannelDiscussionReadState, customThreadOutgoingReadState, availableReactions, availableMessageEffects, savedMessageTags, defaultReaction, accountPeer, accountCountry, suggestAudioTranscription, promises, topicAuthorId, translationState, maxReadStoryId, recommendedChannels, audioTranscriptionTrial, chatThemes, deviceContactsNumbers, chatContentSettings in
+            let (update, ayuBlockedAuthors, ayuMessageFilters, ayuLocalAlbums) = window
+            let (contentSettings, ayuDisplaySettings, ayuArchiveRows) = chatContentSettings
             let (animatedEmojiStickers, premiumGiftStickers, tonGiftStickers) = animatedEmojiAndGiftStickers
             let (historyAppearsCleared, pendingUnpinnedAllMessages, pendingRemovedMessages, currentlyPlayingMessageIdAndType, scrollToMessageId, chatHasBots, allAdMessages) = promises
             let hideSponsoredMessages = ayuDisplaySettings.hideSponsoredMessages
@@ -2489,7 +2634,6 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                 }
                 
                 var audioTranscriptionProvidedByBoost = false
-                var autoTranslate = false
                 var isCopyProtectionEnabled: Bool = data.initialData?.peer?.isCopyProtectionEnabled ?? false
                 for entry in view.additionalData {
                     if case let .peer(_, maybePeer) = entry, let peer = maybePeer {
@@ -2497,7 +2641,6 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                             isCopyProtectionEnabled = peer.isCopyProtectionEnabled
                         }
                         if let channel = peer as? TelegramChannel {
-                            autoTranslate = channel.flags.contains(.autoTranslateEnabled)
                             if let boostLevel = channel.approximateBoostLevel, boostLevel >= premiumConfiguration.minGroupAudioTranscriptionLevel {
                                 audioTranscriptionProvidedByBoost = true
                             }
@@ -2516,7 +2659,8 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                 )
                 
                 var translateToLanguage: (fromLang: String, toLang: String)?
-                if let translationState, (isPremium || autoTranslate)  && translationState.isEnabled {
+                let translationRoute = translationState?.route ?? .unavailable
+                if let translationState = translationState?.state, translationRoute != .unavailable && translationState.isEnabled {
                     var languageCode = translationState.toLang ?? chatPresentationData.strings.baseLanguageCode
                     let rawSuffix = "-raw"
                     if languageCode.hasSuffix(rawSuffix) {
@@ -2527,7 +2671,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                 
                 let isSuspiciousPeer = (data.cachedData as? CachedUserData)?.isSuspiciousPeer ?? false
                 
-                let associatedData = extractAssociatedData(chatLocation: chatLocation, view: view, automaticDownloadNetworkType: networkType, preferredStoryHighQuality: preferredStoryHighQuality, animatedEmojiStickers: animatedEmojiStickers, additionalAnimatedEmojiStickers: additionalAnimatedEmojiStickers, premiumGiftStickers: premiumGiftStickers, tonGiftStickers: tonGiftStickers, subject: subject, currentlyPlayingMessageId: currentlyPlayingMessageIdAndType?.0, isCopyProtectionEnabled: isCopyProtectionEnabled, availableReactions: availableReactions, availableMessageEffects: availableMessageEffects, savedMessageTags: savedMessageTags, defaultReaction: defaultReaction.0, areStarReactionsEnabled: defaultReaction.1, isPremium: isPremium, alwaysDisplayTranscribeButton: alwaysDisplayTranscribeButton, accountPeer: accountPeer, topicAuthorId: topicAuthorId, hasBots: chatHasBots, translateToLanguage: translateToLanguage?.toLang, maxReadStoryId: maxReadStoryId, recommendedChannels: recommendedChannels, audioTranscriptionTrial: audioTranscriptionTrial, chatThemes: chatThemes, deviceContactsNumbers: deviceContactsNumbers, isInline: !rotated, showSensitiveContent: contentSettings.ignoreContentRestrictionReasons.contains("sensitive"), isSuspiciousPeer: isSuspiciousPeer, accountCountry: accountCountry, ayuShowMessageSeconds: ayuDisplaySettings.showMessageSeconds)
+                let associatedData = extractAssociatedData(chatLocation: chatLocation, view: view, automaticDownloadNetworkType: networkType, preferredStoryHighQuality: preferredStoryHighQuality, animatedEmojiStickers: animatedEmojiStickers, additionalAnimatedEmojiStickers: additionalAnimatedEmojiStickers, premiumGiftStickers: premiumGiftStickers, tonGiftStickers: tonGiftStickers, subject: subject, currentlyPlayingMessageId: currentlyPlayingMessageIdAndType?.0, isCopyProtectionEnabled: isCopyProtectionEnabled, availableReactions: availableReactions, availableMessageEffects: availableMessageEffects, savedMessageTags: ayuDisplaySettings.savedReactions?.tags ?? savedMessageTags, defaultReaction: defaultReaction.0, areStarReactionsEnabled: defaultReaction.1, isPremium: isPremium, alwaysDisplayTranscribeButton: alwaysDisplayTranscribeButton, accountPeer: accountPeer, topicAuthorId: topicAuthorId, hasBots: chatHasBots, translateToLanguage: translateToLanguage?.toLang, maxReadStoryId: maxReadStoryId, recommendedChannels: recommendedChannels, audioTranscriptionTrial: audioTranscriptionTrial, chatThemes: chatThemes, deviceContactsNumbers: deviceContactsNumbers, isInline: !rotated, showSensitiveContent: contentSettings.ignoreContentRestrictionReasons.contains("sensitive"), isSuspiciousPeer: isSuspiciousPeer, accountCountry: accountCountry, ayuShowMessageSeconds: ayuDisplaySettings.showMessageSeconds, ayuShowForwardsCount: chatPresentationData.ayuChatAppearance.showForwardsCount, ayuDeletedAppearance: ayuDisplaySettings.deletedAppearance, ayuOwnReplyAppearance: ayuDisplaySettings.replyAppearance)
                 
                 var includeEmbeddedSavedChatInfo = false
                 if case let .replyThread(message) = chatLocation, message.peerId == context.account.peerId, !rotated {
@@ -2609,7 +2753,13 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                     dynamicAdMessages: dynamicAdMessages,
                     isMusicPlaylist: isMusicPlaylist,
                     pinToTopStableId: pinToTopStableId,
-                    ayuMessageFilters: ayuMessageFilters
+                    ayuMessageFilters: ayuMessageFilters,
+                    ayuLocalAlbums: ayuLocalAlbums,
+                    ayuBlockedAuthors: ayuBlockedAuthors,
+                    ayuArchiveRows: ayuArchiveRows,
+                    ayuArchiveIgnoredDates: update.3,
+                    ayuArchiveIgnoredIds: update.4,
+                    ayuSavedReactions: ayuDisplaySettings.savedReactions
                 )
                 let lastHeaderId = filteredEntries.last.flatMap { listMessageDateHeaderId(timestamp: $0.index.timestamp) } ?? 0
                 let processedView = ChatHistoryView(originalView: view, filteredEntries: filteredEntries, associatedData: associatedData, lastHeaderId: lastHeaderId, id: id, locationInput: update.2, ignoreMessagesInTimestampRange: update.3, ignoreMessageIds: update.4)
@@ -2688,7 +2838,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                 var scrollAnimationCurve: ListViewAnimationCurve? = nil
                 if let strongSelf = self, case .default = source {
                     if let translateToLanguage {
-                        strongSelf.translationLang = (fromLang: translateToLanguage.fromLang, toLang: translateToLanguage.toLang)
+                        strongSelf.translationLang = (fromLang: translateToLanguage.fromLang, toLang: translateToLanguage.toLang, onDeviceOnly: translationRoute == .device)
                     } else {
                         strongSelf.translationLang = nil
                     }
@@ -2908,10 +3058,27 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     
     private func beginReadHistoryManagement() {
         let previousMaxIncomingMessageIndexByNamespace = Atomic<[MessageId.Namespace: MessageIndex]>(value: [:])
-        let readHistory = combineLatest(self.maxVisibleIncomingMessageIndex.get(), self.canReadHistory.get())
+        let suppressReadReceipts: Signal<Bool, NoError>
+        if let peerId = self.chatLocation.peerId, peerId != self.context.account.peerId,
+           [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(peerId.namespace) {
+            suppressReadReceipts = self.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+            |> map { $0.ghostSuppressesAutomaticChatReadReports(in: peerId) }
+            |> distinctUntilChanged
+        } else {
+            suppressReadReceipts = .single(false)
+        }
+        let readHistory = combineLatest(self.maxVisibleIncomingMessageIndex.get(), self.canReadHistory.get(), suppressReadReceipts)
         
-        self.readHistoryDisposable.set((readHistory |> deliverOnMainQueue).startStrict(next: { [weak self] messageIndex, canRead in
+        self.readHistoryDisposable.set((readHistory |> deliverOnMainQueue).startStrict(next: { [weak self] messageIndex, canRead, suppressReadReceipts in
             guard let strongSelf = self else {
+                return
+            }
+            if suppressReadReceipts && messageIndex.id.namespace == Namespaces.Message.Cloud {
+                let _ = previousMaxIncomingMessageIndexByNamespace.modify { dict in
+                    var dict = dict
+                    dict.removeValue(forKey: Namespaces.Message.Cloud)
+                    return dict
+                }
                 return
             }
             if !canRead {
@@ -2929,12 +3096,12 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                 }
                 return dict
             }
-            if apply {
+            if apply && !strongSelf.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !strongSelf.context.account.isSupportUser {
                 switch strongSelf.chatLocation {
-                case .peer, .replyThread:
-                    if !strongSelf.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !strongSelf.context.account.isSupportUser {
-                        strongSelf.context.applyMaxReadIndex(for: strongSelf.chatLocation, contextHolder: strongSelf.chatLocationContextHolder, messageIndex: messageIndex)
-                    }
+                case .peer:
+                    let _ = strongSelf.context.engine.messages.applyMaxReadIndexAutomatically(index: messageIndex).start()
+                case .replyThread:
+                    strongSelf.context.applyMaxReadIndex(for: strongSelf.chatLocation, contextHolder: strongSelf.chatLocationContextHolder, messageIndex: messageIndex)
                 case .customChatContents:
                     break
                 }
@@ -2966,6 +3133,10 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     }
     
     private func beginPresentationDataManagement(updated: Signal<PresentationData, NoError>) {
+        let ayuAppearance = self.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> map { AyuChatAppearance(settings: $0) }
+        |> distinctUntilChanged
+
         let appConfiguration = self.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.appConfiguration))
         |> take(1)
         |> map { view in
@@ -2975,9 +3146,10 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         var didSetPresentationData = false
         self.presentationDataDisposable = (combineLatest(queue: .mainQueue(),
             updated |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_beginPresentationDataManagement_updated"),
-            appConfiguration |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_beginPresentationDataManagement_appConfiguration")
+            appConfiguration |> debug_measureTimeToFirstEvent(label: "chatHistoryNode_beginPresentationDataManagement_appConfiguration"),
+            ayuAppearance
         )
-        |> deliverOnMainQueue).startStrict(next: { [weak self] presentationData, appConfiguration in
+        |> deliverOnMainQueue).startStrict(next: { [weak self] presentationData, appConfiguration, appearance in
             if let strongSelf = self {
                 let previousTheme = strongSelf.currentPresentationData.theme
                 let previousStrings = strongSelf.currentPresentationData.strings
@@ -2986,11 +3158,11 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                 
                 let animatedEmojiConfig = ChatHistoryAnimatedEmojiConfiguration.with(appConfiguration: appConfiguration)
                 
-                if !didSetPresentationData || previousTheme !== presentationData.theme || previousStrings !== presentationData.strings || previousWallpaper != presentationData.chatWallpaper || previousAnimatedEmojiScale != animatedEmojiConfig.scale {
+                if !didSetPresentationData || previousTheme !== presentationData.theme || previousStrings !== presentationData.strings || previousWallpaper != presentationData.chatWallpaper || previousAnimatedEmojiScale != animatedEmojiConfig.scale || strongSelf.currentPresentationData.ayuChatAppearance != appearance {
                     didSetPresentationData = true
                     
                     let themeData = ChatPresentationThemeData(theme: presentationData.theme, wallpaper: presentationData.chatWallpaper)
-                    let chatPresentationData = ChatPresentationData(theme: themeData, fontSize: presentationData.chatFontSize, strings: presentationData.strings, dateTimeFormat: presentationData.dateTimeFormat, nameDisplayOrder: presentationData.nameDisplayOrder, disableAnimations: true, largeEmoji: presentationData.largeEmoji, chatBubbleCorners: presentationData.chatBubbleCorners, animatedEmojiScale: animatedEmojiConfig.scale)
+                    let chatPresentationData = ChatPresentationData(theme: themeData, fontSize: presentationData.chatFontSize, strings: presentationData.strings, dateTimeFormat: presentationData.dateTimeFormat, nameDisplayOrder: presentationData.nameDisplayOrder, disableAnimations: true, largeEmoji: presentationData.largeEmoji, chatBubbleCorners: presentationData.chatBubbleCorners, animatedEmojiScale: animatedEmojiConfig.scale, ayuChatAppearance: appearance)
                     
                     strongSelf.currentPresentationData = chatPresentationData
                     
@@ -3491,6 +3663,9 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
             }
             
             
+            // A trailing local copy is not a new incoming message. The last
+            // live entry still owns the end of the visible history range.
+            let lastHistoryIndex = historyView.filteredEntries.lastIndex(where: { !$0.isAyuArchiveEntry })
             let readIndexRange = (0, historyView.filteredEntries.count - 1 - visible.firstIndex)
             
             let toEarlierRange = (0, historyView.filteredEntries.count - 1 - visible.lastIndex - 1)
@@ -3631,9 +3806,9 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                             isTopReplyThreadMessageShownValue = true
                         }
                         if let topVisibleMessageRangeValue = topVisibleMessageRange {
-                            topVisibleMessageRange = ChatTopVisibleMessageRange(lowerBound: topVisibleMessageRangeValue.lowerBound, upperBound: message.index, isLast: i == historyView.filteredEntries.count - 1, isLoading: isLoading)
+                            topVisibleMessageRange = ChatTopVisibleMessageRange(lowerBound: topVisibleMessageRangeValue.lowerBound, upperBound: message.index, isLast: i == lastHistoryIndex, isLoading: isLoading)
                         } else {
-                            topVisibleMessageRange = ChatTopVisibleMessageRange(lowerBound: message.index, upperBound: message.index, isLast: i == historyView.filteredEntries.count - 1, isLoading: isLoading)
+                            topVisibleMessageRange = ChatTopVisibleMessageRange(lowerBound: message.index, upperBound: message.index, isLast: i == lastHistoryIndex, isLoading: isLoading)
                         }
                         if message.id.namespace == Namespaces.Message.Cloud, self.remainingDynamicAdMessageInterval != nil {
                             allVisibleAnchorMessageIds.append((message.id, nodeIndex))
@@ -3697,9 +3872,9 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                                 isTopReplyThreadMessageShownValue = true
                             }
                             if let topVisibleMessageRangeValue = topVisibleMessageRange {
-                                topVisibleMessageRange = ChatTopVisibleMessageRange(lowerBound: topVisibleMessageRangeValue.lowerBound, upperBound: message.index, isLast: i == historyView.filteredEntries.count - 1, isLoading: isLoading)
+                                topVisibleMessageRange = ChatTopVisibleMessageRange(lowerBound: topVisibleMessageRangeValue.lowerBound, upperBound: message.index, isLast: i == lastHistoryIndex, isLoading: isLoading)
                             } else {
-                                topVisibleMessageRange = ChatTopVisibleMessageRange(lowerBound: message.index, upperBound: message.index, isLast: i == historyView.filteredEntries.count - 1, isLoading: isLoading)
+                                topVisibleMessageRange = ChatTopVisibleMessageRange(lowerBound: message.index, upperBound: message.index, isLast: i == lastHistoryIndex, isLoading: isLoading)
                             }
                         }
                         if let message = messages.first {
@@ -3990,7 +4165,9 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
             return VisibleMessageRange(lowerBound: range.lowerBound, upperBound: range.upperBound)
         })
         
-        if let loaded = displayedRange.visibleRange, let firstEntry = historyView.filteredEntries.first, let lastEntry = historyView.filteredEntries.last {
+        if let loaded = displayedRange.visibleRange,
+           let firstEntry = historyView.filteredEntries.first(where: { !$0.isAyuArchiveEntry }),
+           let lastEntry = historyView.filteredEntries.last(where: { !$0.isAyuArchiveEntry }) {
             var mathesFirst = false
             if loaded.firstIndex <= 5 {
                 var firstHasGroups = false
@@ -4356,7 +4533,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     
     public func latestMessageInCurrentHistoryView() -> EngineMessage? {
         if let historyView = self.historyView {
-            if historyView.originalView.laterId == nil, let firstEntry = historyView.filteredEntries.last {
+            if historyView.originalView.laterId == nil, let firstEntry = historyView.filteredEntries.last(where: { !$0.isAyuArchiveEntry }) {
                 if case let .MessageEntry(message, _, _, _, _, _) = firstEntry {
                     return EngineMessage(message)
                 }
@@ -4382,8 +4559,8 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     
     public func messageInCurrentHistoryView(after messageId: EngineMessage.Id) -> EngineMessage? {
         if let historyView = self.historyView {
-            if let index = historyView.filteredEntries.firstIndex(where: { $0.firstIndex.id == messageId }), index < historyView.filteredEntries.count - 1 {
-                let nextEntry = historyView.filteredEntries[index + 1]
+            if let index = historyView.filteredEntries.firstIndex(where: { !$0.isAyuArchiveEntry && $0.firstIndex.id == messageId }),
+               let nextEntry = historyView.filteredEntries[(index + 1)...].first(where: { !$0.isAyuArchiveEntry }) {
                 if case let .MessageEntry(message, _, _, _, _, _) = nextEntry {
                     return EngineMessage(message)
                 } else if case let .MessageGroupEntry(_, messages, _) = nextEntry, let firstMessage = messages.first {
@@ -4396,8 +4573,8 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
 
     public func messageInCurrentHistoryView(before messageId: EngineMessage.Id) -> EngineMessage? {
         if let historyView = self.historyView {
-            if let index = historyView.filteredEntries.firstIndex(where: { $0.firstIndex.id == messageId }), index > 0 {
-                let nextEntry = historyView.filteredEntries[index - 1]
+            if let index = historyView.filteredEntries.firstIndex(where: { !$0.isAyuArchiveEntry && $0.firstIndex.id == messageId }),
+               let nextEntry = historyView.filteredEntries[..<index].last(where: { !$0.isAyuArchiveEntry }) {
                 if case let .MessageEntry(message, _, _, _, _, _) = nextEntry {
                     return EngineMessage(message)
                 } else if case let .MessageGroupEntry(_, messages, _) = nextEntry, let firstMessage = messages.first {
@@ -5019,16 +5196,21 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                         hasPlentyOfMessages = true
                         hasLotsOfMessages = true
                     } else if !historyView.originalView.holeEarlier && !historyView.originalView.holeLater {
-                        if historyView.filteredEntries.count >= 1 {
+                        // Local rows are visible, but do not qualify a chat
+                        // for message-count based suggestions or bot panels.
+                        let historyCount = historyView.filteredEntries.reduce(0) { count, entry in
+                            return entry.isAyuArchiveEntry ? count : count + 1
+                        }
+                        if historyCount >= 1 {
                             hasAnyMessages = true
                         }
-                        if historyView.filteredEntries.count >= 3 {
+                        if historyCount >= 3 {
                             hasAtLeast3Messages = true
                         }
-                        if historyView.filteredEntries.count >= 10 {
+                        if historyCount >= 10 {
                             hasPlentyOfMessages = true
                         }
-                        if historyView.filteredEntries.count >= 40 {
+                        if historyCount >= 40 {
                             hasLotsOfMessages = true
                         }
                     }

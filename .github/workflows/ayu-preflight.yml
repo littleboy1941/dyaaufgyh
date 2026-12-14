@@ -1,0 +1,142 @@
+name: Goldagram preflight
+on:
+  push:
+    branches: [goldagram/preflight-13.5]
+permissions:
+  contents: read
+
+jobs:
+  swift:
+    if: "!contains(github.event.head_commit.message, '[sim-only]')"
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check Swift syntax and module boundaries
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
+          sudo xcode-select -s /Applications/Xcode_$version.app/Contents/Developer
+          xcodebuild -version
+          git fetch --no-tags --depth=1 --filter=blob:none origin 49422a445247dca14c16bf96035456be6d6c5773
+          python3 - <<'PY'
+          import subprocess
+          # Parse exactly the files changed from the camera release, even on a retry.
+          paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", "--diff-filter=AM", "49422a445247dca14c16bf96035456be6d6c5773", "HEAD", "--", "*.swift"]).decode().strip("\0").split("\0")
+          assert len(paths) > 200
+          print("Swift sources:", len(paths), flush=True)
+          subprocess.run(["xcrun", "swiftc", "-frontend", "-parse", *paths], check=True)
+          PY
+          python3 build-system/Make/PostboxImportCheck.py
+      - name: Run Swift filters and check ICU for iPhone
+        if: always() && !cancelled()
+        run: bash tools/ayu-preflight/filters.sh
+      - name: Import and export Android Room fixtures
+        if: always() && !cancelled()
+        id: room
+        env:
+          AYU_TEST_OUTPUT: ${{ runner.temp }}/synthetic-room
+        run: bash tools/ayu-preflight/archive/run.sh
+      - name: Save synthetic Swift outputs for Android readback
+        if: "!cancelled() && steps.room.outcome == 'success'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-room
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/synthetic-room/room32.sqlite
+            ${{ runner.temp }}/synthetic-room/room34.sqlite
+            ${{ runner.temp }}/synthetic-room/room35.sqlite
+            ${{ runner.temp }}/synthetic-room/room39.sqlite
+      - name: Typecheck iPhone modules and run isolated XCTest suites
+        if: always() && !cancelled()
+        run: bash tools/ayu-preflight/isolated.sh
+  simulator:
+    if: contains(github.event.head_commit.message, '[sim-only]') || contains(github.event.head_commit.message, '[simulator]')
+    runs-on: xcode-27
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select Xcode
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
+          sudo xcode-select -s /Applications/Xcode_$version.app/Contents/Developer
+          xcodebuild -version
+      - name: Run isolated XCTest suites on iPhone Simulator
+        run: bash tools/ayu-preflight/simulator.sh
+
+  ios:
+    if: contains(github.event.head_commit.message, '[modules]')
+    runs-on: xcode-27
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Select Xcode and prepare simulator
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')
+          sudo xcode-select -s /Applications/Xcode_$version.app/Contents/Developer
+          xcodebuild -version
+          if ! xcrun metal -v >/dev/null 2>&1; then xcodebuild -downloadComponent MetalToolchain; fi
+          xcrun metal -v
+          xcrun simctl list runtimes
+          df -h /
+      - uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: /Users/Shared/goldagram-sim-cache
+          key: goldagram-preflight-sim-${{ runner.arch }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}
+          restore-keys: |
+            goldagram-preflight-sim-${{ runner.arch }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-
+      - name: Prepare Bazel and simulator targets
+        id: prepare
+        run: bash tools/ayu-preflight/modules.sh prepare
+      - name: Compile nine simulator test bundles and their dependencies
+        id: modules
+        timeout-minutes: 205
+        run: bash tools/ayu-preflight/modules.sh compile
+      - name: Test TelegramCore on iPhone Simulator
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        timeout-minutes: 25
+        run: bash tools/ayu-preflight/modules.sh core
+      - name: Test notifications and UI modules on iPhone Simulator
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        timeout-minutes: 40
+        run: bash tools/ayu-preflight/modules.sh tests
+      - name: Check XCTest coverage
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        run: python3 tools/ayu-preflight/check_tests.py
+      - name: Build TelegramUI framework after the simulator tests
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        timeout-minutes: 60
+        run: bash tools/ayu-preflight/modules.sh ui
+      - name: Stop Bazel before saving the cache
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        timeout-minutes: 5
+        run: bash tools/ayu-preflight/modules.sh shutdown
+      - name: Measure cache
+        if: always() && !cancelled()
+        id: size
+        run: |
+          df -h /
+          dir=/Users/Shared/goldagram-sim-cache
+          if [[ -d "$dir" ]]; then
+            mb=$(du -sm "$dir" | cut -f1)
+            echo "Cache size $mb MB"
+            # 9,370 MiB before compression in the first debug simulator build.
+            if (( mb > 20 )); then echo 'save=true' >> "$GITHUB_OUTPUT"; fi
+          fi
+      - uses: actions/cache/save@v4
+        # A second full snapshot can evict the release cache. Keep a working base
+        # across small fixes. On a miss always save, including after a compile error.
+        if: always() && !cancelled() && steps.size.outputs.save == 'true' && (steps.restore.outputs.cache-matched-key == '' || contains(github.event.head_commit.message, '[refresh-sim-cache]'))
+        with:
+          path: /Users/Shared/goldagram-sim-cache
+          key: goldagram-preflight-sim-${{ runner.arch }}-${{ hashFiles('versions.json', 'MODULE.bazel') }}-${{ github.run_id }}

@@ -808,7 +808,7 @@ public func enqueueMessages(account: Account, peerId: PeerId, messages: [Enqueue
             }
 
             if !normalMessages.isEmpty {
-                let normalIds = enqueueMessages(transaction: transaction, account: account, peerId: peerId, messages: normalMessages)
+                let normalIds = enqueueMessages(transaction: transaction, account: account, peerId: peerId, messages: normalMessages, applySilentDefault: true)
                 for i in 0 ..< min(normalIds.count, normalMessageIndices.count) {
                     resultIds[normalMessageIndices[i]] = normalIds[i]
                 }
@@ -914,12 +914,67 @@ public func resendMessages(account: Account, messageIds: [MessageId]) -> Signal<
     }
 }
 
-func enqueueMessages(transaction: Transaction, account: Account, peerId: PeerId, messages: [(Bool, EnqueueMessage)], disableAutoremove: Bool = false, transformGroupingKeysWithPeerId: Bool = false) -> [MessageId?] {
+// A batch shares one timestamp, including captions and album parts. Keep explicit
+// schedules and unsupported selections intact as a whole.
+func ayuGhostScheduleDelay(settings: AyuSettings, peerId: PeerId, messages: [(Bool, EnqueueMessage)]) -> Int32? {
+    guard settings.ghostMode, settings.ghostSchedule, settings.ghostSuppressesOnline, settings.ghostSuppressesStoryViewReports,
+          settings.ghostSuppressesAutomaticChatReadReports(in: peerId),
+          settings.ghostSuppressesTyping(in: peerId), !messages.isEmpty else { return nil }
+    var totalBytes: Double = 0
+    var hasMedia = false
+    for (_, message) in messages {
+        guard case let .message(_, attributes, _, reference, _, reply, story, _, _, _) = message,
+              story == nil, reply == nil || reply?.messageId.peerId == peerId,
+              !attributes.contains(where: {
+                  $0 is OutgoingScheduleInfoMessageAttribute || $0 is OutgoingQuickReplyMessageAttribute ||
+                  $0 is AutoremoveTimeoutMessageAttribute || $0 is AutoclearTimeoutMessageAttribute ||
+                  $0 is PaidStarsMessageAttribute || $0 is SuggestedPostMessageAttribute ||
+                  $0 is InlineBotMessageAttribute || $0 is EphemeralOutgoingMessageAttribute || $0 is SendAsMessageAttribute
+              }) else { return nil }
+        guard let media = reference?.media else { continue }
+        if let file = media as? TelegramMediaFile {
+            totalBytes += Double(max(0, file.size ?? file.resource.size ?? 0))
+        } else if let image = media as? TelegramMediaImage {
+            totalBytes += Double(max(0, largestImageRepresentation(image.representations)?.resource.size ?? 0))
+        } else if media is TelegramMediaWebpage {
+            continue
+        } else {
+            return nil
+        }
+        hasMedia = true
+    }
+    guard hasMedia else { return 12 }
+    let delay = max(6.0, ceil(totalBytes / 1048576.0 * 4.5))
+    guard delay < Double(Int32.max) else { return nil }
+    return Int32(delay)
+}
+
+private func ayuSilentSendDefault(transaction: Transaction, peerId: PeerId, accountPeerId: PeerId) -> Bool {
+    guard peerId != accountPeerId,
+          [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(peerId.namespace),
+          let settings = transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self) else {
+        return false
+    }
+    return settings.ayuSendsSilentlyByDefault(in: peerId)
+}
+
+func ayuCanApplySilentSendDefault(to attributes: [MessageAttribute]) -> Bool {
+    return !attributes.contains(where: {
+        $0 is NotificationInfoMessageAttribute || $0 is OutgoingScheduleInfoMessageAttribute || $0 is OutgoingQuickReplyMessageAttribute
+    })
+}
+
+func ayuStandaloneSendsSilently(transaction: Transaction, peerId: PeerId, accountPeerId: PeerId, attributes: [MessageAttribute]) -> Bool {
+    return ayuCanApplySilentSendDefault(to: attributes) && ayuSilentSendDefault(transaction: transaction, peerId: peerId, accountPeerId: accountPeerId)
+}
+
+func enqueueMessages(transaction: Transaction, account: Account, peerId: PeerId, messages: [(Bool, EnqueueMessage)], disableAutoremove: Bool = false, transformGroupingKeysWithPeerId: Bool = false, applySilentDefault: Bool = false) -> [MessageId?] {
+    let sendSilentlyByDefault = applySilentDefault && ayuSilentSendDefault(transaction: transaction, peerId: peerId, accountPeerId: account.peerId)
     /**
      * If it is a support account, mark messages as read here as they are
      * not marked as read when chat is opened.
      **/
-    if account.isSupportUser {
+    if account.isSupportUser, !ayuSuppressAutomaticChatRead(transaction: transaction, peerId: peerId, accountPeerId: account.peerId) {
         let namespace: MessageId.Namespace
         if peerId.namespace == Namespaces.Peer.SecretChat {
             namespace = Namespaces.Message.SecretIncoming
@@ -956,6 +1011,11 @@ func enqueueMessages(transaction: Transaction, account: Account, peerId: PeerId,
     var updatedMessages: [(Bool, EnqueueMessage)] = []
     outer: for (transformedMedia, message) in messages {
         var updatedMessage = message
+        if sendSilentlyByDefault, ayuCanApplySilentSendDefault(to: message.attributes) {
+            updatedMessage = message.withUpdatedAttributes { attributes in
+                return attributes + [NotificationInfoMessageAttribute(flags: .muted)]
+            }
+        }
         if transformGroupingKeysWithPeerId {
             updatedMessage = updatedMessage.withUpdatedGroupingKey { groupingKey -> Int64? in
                 if let groupingKey = groupingKey {
@@ -966,7 +1026,7 @@ func enqueueMessages(transaction: Transaction, account: Account, peerId: PeerId,
             }
         }
         
-        switch message {
+        switch updatedMessage {
             case let .message(_, attributes, _, _, threadId, replyToMessageId, _, _, _, _):
                 if let replyToMessageId = replyToMessageId, (replyToMessageId.messageId.peerId != peerId && peerId.namespace == Namespaces.Peer.SecretChat), let replyMessage = transaction.getMessage(replyToMessageId.messageId) {
                     var canBeForwarded = true
@@ -1006,6 +1066,19 @@ func enqueueMessages(transaction: Transaction, account: Account, peerId: PeerId,
     
     if let peer = transaction.getPeer(peerId), let accountPeer = transaction.getPeer(account.peerId) {
         let peerPresence = transaction.getPeerPresence(peerId: peerId)
+        if applySilentDefault, !account.isSupportUser, peerId != account.peerId,
+           [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(peerId.namespace),
+           (peer as? TelegramUser)?.botInfo == nil,
+           let settings = transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self),
+           let delay = ayuGhostScheduleDelay(settings: settings, peerId: peerId, messages: messages),
+           let time = Int32(exactly: Int64(account.network.context.globalTime()) + Int64(delay)),
+           time < scheduleWhenOnlineTimestamp {
+            updatedMessages = updatedMessages.map { transformed, message in
+                return (transformed, message.withUpdatedAttributes { attributes in
+                    return attributes + [OutgoingScheduleInfoMessageAttribute(scheduleTime: time, repeatPeriod: nil)]
+                })
+            }
+        }
         
         var storeMessages: [StoreMessage] = []
         var timestamp = Int32(account.network.context.globalTime())

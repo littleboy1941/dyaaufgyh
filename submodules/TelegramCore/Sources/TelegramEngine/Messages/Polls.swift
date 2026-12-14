@@ -115,6 +115,7 @@ func _internal_requestMessageSelectPollOption(account: Account, messageId: Messa
                         break
                     }
                     account.stateManager.addUpdates(result)
+                    ayuGhostReadAfterInteraction(transaction: transaction, stateManager: account.stateManager, messageId: messageId)
                     return resultPoll
                 }
                 |> castError(RequestMessageSelectPollOptionError.self)

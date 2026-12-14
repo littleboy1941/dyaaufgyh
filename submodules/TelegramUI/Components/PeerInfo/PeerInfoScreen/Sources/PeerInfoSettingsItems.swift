@@ -556,13 +556,13 @@ func settingsEditingItems(data: PeerInfoScreenData?, state: PeerInfoState, conte
     }))
     
     var hasPremiumAccounts = false
-    if data.peer?.isPremium == true && !context.account.testingEnvironment {
+    if (data.peer?.isPremium == true || data.ayuLocalPremiumBadge) && !context.account.testingEnvironment {
         hasPremiumAccounts = true
     }
     if let settings = data.globalSettings {
         for (accountContext, peer, _) in settings.accountsAndPeers {
             if !accountContext.account.testingEnvironment {
-                if peer.isPremium {
+                if peer.isPremium || accountContext.ayuLocalPremium {
                     hasPremiumAccounts = true
                     break
                 }

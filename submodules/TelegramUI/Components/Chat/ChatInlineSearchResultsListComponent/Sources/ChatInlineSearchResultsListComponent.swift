@@ -72,14 +72,28 @@ public final class ChatInlineSearchResultsListComponent: Component {
         case search(query: String, includeSavedPeers: Bool)
         case monoforumChats(query: String)
     }
+
+    public struct SearchPage {
+        let result: SearchMessagesResult
+        let hiddenIds: Set<EngineMessage.Id>
+
+        public init(result: SearchMessagesResult, hiddenIds: Set<EngineMessage.Id>) {
+            self.result = result
+            self.hiddenIds = hiddenIds
+        }
+    }
     
     public final class ScrollingState {
-        fileprivate let entryId: Entry.Id
+        fileprivate let messageId: EngineMessage.Id
         fileprivate let entryOffset: CGFloat
+        fileprivate weak var context: AccountContext?
+        fileprivate let searchLocation: SearchMessagesLocation?
         
-        fileprivate init(entryId: Entry.Id, entryOffset: CGFloat) {
-            self.entryId = entryId
+        fileprivate init(messageId: EngineMessage.Id, entryOffset: CGFloat, context: AccountContext, searchLocation: SearchMessagesLocation?) {
+            self.messageId = messageId
             self.entryOffset = entryOffset
+            self.context = context
+            self.searchLocation = searchLocation
         }
     }
     
@@ -91,10 +105,13 @@ public final class ChatInlineSearchResultsListComponent: Component {
     public let inputHeight: CGFloat
     public let showEmptyResults: Bool
     public let initialScrollingState: ScrollingState?
+    public let archiveHits: [AyuArchiveSearchHit]
+    public let searchLocation: SearchMessagesLocation?
+    public let archiveSelected: (EngineMessage.Id) -> Void
     public let messageSelected: (EngineMessage) -> Void
     public let peerSelected: (EnginePeer) -> Void
     public let loadTagMessages: (EngineMemoryBuffer, EngineMessage.Index?) -> Signal<EngineRawMessageHistoryView, NoError>?
-    public let getSearchResult: () -> Signal<SearchMessagesResult?, NoError>?
+    public let getSearchResult: () -> Signal<SearchPage?, NoError>?
     public let getSavedPeers: (String) -> Signal<[(EnginePeer, EngineMessage.Index?)], NoError>?
     public let getChats: (String) -> Signal<EngineChatList?, NoError>?
     public let loadMoreSearchResults: () -> Void
@@ -108,10 +125,13 @@ public final class ChatInlineSearchResultsListComponent: Component {
         inputHeight: CGFloat,
         showEmptyResults: Bool,
         initialScrollingState: ScrollingState?,
+        archiveHits: [AyuArchiveSearchHit],
+        searchLocation: SearchMessagesLocation?,
+        archiveSelected: @escaping (EngineMessage.Id) -> Void,
         messageSelected: @escaping (EngineMessage) -> Void,
         peerSelected: @escaping (EnginePeer) -> Void,
         loadTagMessages: @escaping (EngineMemoryBuffer, EngineMessage.Index?) -> Signal<EngineRawMessageHistoryView, NoError>?,
-        getSearchResult: @escaping () -> Signal<SearchMessagesResult?, NoError>?,
+        getSearchResult: @escaping () -> Signal<SearchPage?, NoError>?,
         getSavedPeers: @escaping (String) -> Signal<[(EnginePeer, EngineMessage.Index?)], NoError>?,
         getChats: @escaping (String) -> Signal<EngineChatList?, NoError>?,
         loadMoreSearchResults: @escaping () -> Void
@@ -124,6 +144,9 @@ public final class ChatInlineSearchResultsListComponent: Component {
         self.inputHeight = inputHeight
         self.showEmptyResults = showEmptyResults
         self.initialScrollingState = initialScrollingState
+        self.archiveHits = archiveHits
+        self.searchLocation = searchLocation
+        self.archiveSelected = archiveSelected
         self.messageSelected = messageSelected
         self.peerSelected = peerSelected
         self.loadTagMessages = loadTagMessages
@@ -143,7 +166,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
         if lhs.peerId != rhs.peerId {
             return false
         }
-        if lhs.contents != rhs.contents {
+        if lhs.contents != rhs.contents || lhs.searchLocation != rhs.searchLocation || lhs.archiveHits != rhs.archiveHits {
             return false
         }
         if lhs.insets != rhs.insets {
@@ -162,19 +185,33 @@ public final class ChatInlineSearchResultsListComponent: Component {
         enum Id: Hashable {
             case peer(EnginePeer.Id)
             case message(EngineMessage.Id)
+            case archived(EngineMessage.Id)
             case chat(EngineChatList.Item.Id)
         }
         
         case peer(EnginePeer)
-        case message(EngineMessage)
+        case message(EngineMessage, hidden: Bool = false)
+        case archived(AyuArchiveSearchHit)
         case chat(EngineChatList.Item)
+
+        // A server page can replace a snapshot while the list is closed.
+        // The two row classes have different diff ids but share a scroll anchor.
+        var messageId: EngineMessage.Id? {
+            switch self {
+            case let .message(message, _): return message.id
+            case let .archived(hit): return hit.index.id
+            case .peer, .chat: return nil
+            }
+        }
         
         var id: Id {
             switch self {
             case let .peer(peer):
                 return .peer(peer.id)
-            case let .message(message):
+            case let .message(message, _):
                 return .message(message.id)
+            case let .archived(hit):
+                return .archived(hit.index.id)
             case let .chat(chat):
                 return .chat(chat.id)
             }
@@ -188,12 +225,12 @@ public final class ChatInlineSearchResultsListComponent: Component {
                 } else {
                     return false
                 }
-            case let .message(message):
-                if case .message(message) = rhs {
-                    return true
-                } else {
-                    return false
-                }
+            case let .message(message, hidden):
+                guard case let .message(other, otherHidden) = rhs else { return false }
+                return message == other && message.stableVersion == other.stableVersion && hidden == otherHidden
+            case let .archived(hit):
+                guard case let .archived(other) = rhs else { return false }
+                return hit == other
             case let .chat(chat):
                 if case .chat(chat) = rhs {
                     return true
@@ -212,19 +249,30 @@ public final class ChatInlineSearchResultsListComponent: Component {
                         return lhsPeer.debugDisplayTitle < rhsPeer.debugDisplayTitle
                     }
                     return lhsPeer.id < rhsPeer.id
-                case .message:
+                case .message, .archived:
                     return true
                 case .chat:
                     return true
                 }
-            case let .message(lhsMessage):
+            case let .message(lhsMessage, _):
                 switch rhs {
                 case .peer:
                     return false
                 case .chat:
                     return false
-                case let .message(rhsMessage):
+                case let .message(rhsMessage, _):
                     return lhsMessage.index > rhsMessage.index
+                case let .archived(hit):
+                    return lhsMessage.index > hit.index
+                }
+            case let .archived(hit):
+                switch rhs {
+                case .peer, .chat:
+                    return false
+                case let .message(message, _):
+                    return hit.index > message.index
+                case let .archived(other):
+                    return hit.index > other.index
                 }
             case let .chat(lhsChat):
                 switch rhs {
@@ -232,7 +280,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
                     return lhsChat.index > rhsChat.index
                 case .peer:
                     return false
-                case .message:
+                case .message, .archived:
                     return true
                 }
             }
@@ -243,7 +291,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
         enum ContentId: Equatable {
             case empty
             case tag(EngineMemoryBuffer)
-            case search(String)
+            case search(String, SearchMessagesLocation? = nil)
         }
         
         var id: Int
@@ -252,6 +300,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
         var messages: [EngineMessage]
         var hasEarlier: Bool
         var hasLater: Bool
+        let lastMessageRow: Int?
         
         init(id: Int, contentId: ContentId, entries: [Entry], messages: [EngineMessage], hasEarlier: Bool, hasLater: Bool) {
             self.id = id
@@ -260,6 +309,10 @@ public final class ChatInlineSearchResultsListComponent: Component {
             self.messages = messages
             self.hasEarlier = hasEarlier
             self.hasLater = hasLater
+            self.lastMessageRow = entries.lastIndex(where: { entry in
+                if case .message = entry { return true }
+                return false
+            })
         }
     }
     
@@ -277,8 +330,10 @@ public final class ChatInlineSearchResultsListComponent: Component {
         private var searchContents: (index: EngineMessage.Index?, disposable: Disposable?)?
         
         private var nextContentsId: Int = 0
+        private var selectionScopeId: Int = 0
         private var contentsState: ContentsState?
         private var appliedContentsState: ContentsState?
+        private var pendingScroll: ScrollingState?
         
         private var currentChatListPresentationData: (Presentation, ChatListPresentationData)?
         private var chatListNodeInteraction: ChatListNodeInteraction?
@@ -303,6 +358,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
                 guard let self else {
                     return
                 }
+                self.pendingScroll = nil
                 self.window?.endEditing(true)
             }
         }
@@ -386,23 +442,38 @@ public final class ChatInlineSearchResultsListComponent: Component {
         }
         
         public func scrollingState() -> ScrollingState? {
+            guard let component = self.component, let entries = self.appliedContentsState?.entries else { return nil }
             var scrollingState: ScrollingState?
             self.listNode.forEachVisibleItemNode { itemNode in
-                if scrollingState != nil {
-                    return
-                }
-                if let itemNode = itemNode as? ChatListItemNode, let item = itemNode.item {
-                    switch item.content {
-                    case let .peer(peerData):
-                        if let message = peerData.messages.first {
-                            scrollingState = ScrollingState(entryId: .message(message.id), entryOffset: itemNode.frame.minY - self.listNode.insets.top)
-                        }
-                    default:
-                        break
-                    }
-                }
+                guard scrollingState == nil, let index = (itemNode as? ListViewItemNode)?.index,
+                      entries.indices.contains(index), let messageId = entries[index].messageId else { return }
+                scrollingState = ScrollingState(messageId: messageId, entryOffset: itemNode.frame.minY - self.listNode.insets.top, context: component.context, searchLocation: component.searchLocation)
             }
             return scrollingState
+        }
+
+        private func setSearchRows(query: String, serverEntries: [Entry], messages: [EngineMessage], hasEarlier: Bool) {
+            guard let component = self.component else { return }
+            var ids = Set<EngineMessage.Id>()
+            var entries = serverEntries.filter { entry in
+                switch entry {
+                case let .message(message, _): return ids.insert(message.id).inserted
+                case .archived: return false
+                case .peer, .chat: return true
+                }
+            }
+            for hit in component.archiveHits where ids.insert(hit.index.id).inserted {
+                entries.append(.archived(hit))
+            }
+            entries.sort()
+            self.contentsState = ContentsState(
+                id: self.nextContentsId, contentId: .search(query, component.searchLocation),
+                entries: entries, messages: messages, hasEarlier: hasEarlier, hasLater: false
+            )
+            self.nextContentsId += 1
+            if !self.isUpdating {
+                self.state?.updated(transition: .immediate)
+            }
         }
         
         func update(component: ChatInlineSearchResultsListComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
@@ -412,6 +483,33 @@ public final class ChatInlineSearchResultsListComponent: Component {
             }
             
             let previousComponent = self.component
+            let accountChanged = previousComponent?.context !== component.context
+            let scopeChanged = accountChanged || previousComponent?.peerId != component.peerId
+                || previousComponent?.contents != component.contents || previousComponent?.searchLocation != component.searchLocation
+            if accountChanged {
+                self.hintDeletedChats.removeAll()
+                self.hintAnimateListTransition = false
+            }
+            if previousComponent == nil, let initial = component.initialScrollingState,
+               initial.context === component.context, initial.searchLocation == component.searchLocation {
+                self.pendingScroll = initial
+            } else if scopeChanged {
+                self.pendingScroll = nil
+            }
+            if scopeChanged {
+                // A previous row may finish its tap after this list switched
+                // account, topic or query, even when both contain the same id.
+                self.selectionScopeId += 1
+                self.chatListNodeInteraction = nil
+                self.tagContents?.disposable?.dispose()
+                self.tagContents = nil
+                self.searchContents?.disposable?.dispose()
+                self.searchContents = nil
+                // A topic or account switch can keep the same Saved Messages
+                // tag. Remove the old rows before awaiting the new history.
+                self.contentsState = ContentsState(id: self.nextContentsId, contentId: .empty, entries: [], messages: [], hasEarlier: false, hasLater: false)
+                self.nextContentsId += 1
+            }
             
             self.component = component
             self.state = state
@@ -453,14 +551,12 @@ public final class ChatInlineSearchResultsListComponent: Component {
                     return
                 }
                 var loadAroundIndex: EngineMessage.Index?
-                if visibleRange.firstIndex <= 5 {
-                    if contentsState.hasLater {
-                        loadAroundIndex = contentsState.messages.first?.index
-                    }
-                } else if visibleRange.lastIndex >= contentsState.messages.count - 5 {
-                    if contentsState.hasEarlier {
-                        loadAroundIndex = contentsState.messages.last?.index
-                    }
+                if contentsState.hasLater && visibleRange.firstIndex <= 5 {
+                    loadAroundIndex = contentsState.messages.first?.index
+                } else if contentsState.hasEarlier, let lastMessageRow = contentsState.lastMessageRow, visibleRange.lastIndex >= lastMessageRow - 4 {
+                    // Archive rows can precede or follow the last server hit.
+                    // Request the next server page as that hit scrolls into view.
+                    loadAroundIndex = contentsState.messages.last?.index
                 }
                 
                 if let (currentIndex, disposable) = self.tagContents {
@@ -475,8 +571,8 @@ public final class ChatInlineSearchResultsListComponent: Component {
                             
                             if let historySignal = component.loadTagMessages(tag, self.tagContents?.index) {
                                 updatedDisposable.set((historySignal
-                                |> deliverOnMainQueue).startStrict(next: { [weak self] view in
-                                    guard let self else {
+                                |> deliverOnMainQueue).startStrict(next: { [weak self, weak updatedDisposable] view in
+                                    guard let self, let updatedDisposable, self.tagContents?.disposable === updatedDisposable else {
                                         return
                                     }
                                     
@@ -532,47 +628,19 @@ public final class ChatInlineSearchResultsListComponent: Component {
             
             switch component.contents {
             case .empty:
-                if previousComponent?.contents != component.contents {
-                    self.tagContents?.disposable?.dispose()
-                    self.tagContents = nil
-                    
-                    self.searchContents?.disposable?.dispose()
-                    self.searchContents = nil
-                    
-                    let contentsId = self.nextContentsId
-                    self.nextContentsId += 1
-                    self.contentsState = ContentsState(
-                        id: contentsId,
-                        contentId: .empty,
-                        entries: [],
-                        messages: [],
-                        hasEarlier: false,
-                        hasLater: false
-                    )
-                    if !self.isUpdating {
-                        self.state?.updated(transition: .immediate)
-                    }
-                    
-                    if !self.didSetReady {
-                        self.didSetReady = true
-                        self.isReadyPromise.set(.single(true))
-                    }
+                if !self.didSetReady {
+                    self.didSetReady = true
+                    self.isReadyPromise.set(.single(true))
                 }
             case let .tag(tag):
-                if previousComponent?.contents != component.contents {
-                    self.tagContents?.disposable?.dispose()
-                    self.tagContents = nil
-                    
-                    self.searchContents?.disposable?.dispose()
-                    self.searchContents = nil
-                    
+                if scopeChanged {
                     let disposable = MetaDisposable()
                     self.tagContents = (nil, disposable)
                     
                     if let historySignal = component.loadTagMessages(tag, self.tagContents?.index) {
                         disposable.set((historySignal
-                        |> deliverOnMainQueue).startStrict(next: { [weak self] view in
-                            guard let self else {
+                        |> deliverOnMainQueue).startStrict(next: { [weak self, weak disposable] view in
+                            guard let self, let disposable, self.tagContents?.disposable === disposable else {
                                 return
                             }
                             
@@ -604,15 +672,12 @@ public final class ChatInlineSearchResultsListComponent: Component {
                     }
                 }
             case let .search(query, includeSavedPeers):
-                if previousComponent?.contents != component.contents {
-                    self.tagContents?.disposable?.dispose()
-                    self.tagContents = nil
-                    
-                    self.searchContents?.disposable?.dispose()
-                    self.searchContents = nil
-                    
+                if scopeChanged {
                     let disposable = MetaDisposable()
                     self.searchContents = (nil, disposable)
+                    // Clear the previous query, including archived text, before
+                    // waiting for an asynchronous server filter evaluation.
+                    self.setSearchRows(query: query, serverEntries: [], messages: [], hasEarlier: false)
                     
                     let savedPeers: Signal<[(EnginePeer, EngineMessage.Index?)], NoError>
                     if includeSavedPeers, !query.isEmpty, let savedPeersSignal = component.getSavedPeers(query) {
@@ -623,7 +688,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
                     
                     if let historySignal = component.getSearchResult() {
                         disposable.set((savedPeers
-                        |> mapToSignal { savedPeers -> Signal<([(EnginePeer, EngineMessage.Index?)], SearchMessagesResult?), NoError> in
+                        |> mapToSignal { savedPeers -> Signal<([(EnginePeer, EngineMessage.Index?)], SearchPage?), NoError> in
                             if savedPeers.isEmpty {
                                 return historySignal
                                 |> map { result in
@@ -636,11 +701,12 @@ public final class ChatInlineSearchResultsListComponent: Component {
                                 }
                             }
                         }
-                        |> deliverOnMainQueue).startStrict(next: { [weak self] savedPeers, result in
-                            guard let self else {
+                        |> deliverOnMainQueue).startStrict(next: { [weak self, weak disposable] savedPeers, page in
+                            guard let self, let disposable, self.searchContents?.disposable === disposable else {
                                 return
                             }
                             
+                            let result = page?.result
                             let messages: [EngineMessage] = result?.messages.map { entry in
                                 return EngineMessage(entry)
                             } ?? []
@@ -650,23 +716,9 @@ public final class ChatInlineSearchResultsListComponent: Component {
                                 entries.append(.peer(peer))
                             }
                             for message in messages {
-                                entries.append(.message(message))
+                                entries.append(.message(message, hidden: page?.hiddenIds.contains(message.id) == true))
                             }
-                            entries.sort()
-                            
-                            let contentsId = self.nextContentsId
-                            self.nextContentsId += 1
-                            self.contentsState = ContentsState(
-                                id: contentsId,
-                                contentId: .search(query),
-                                entries: entries,
-                                messages: messages,
-                                hasEarlier: !(result?.completed ?? true),
-                                hasLater: false
-                            )
-                            if !self.isUpdating {
-                                self.state?.updated(transition: .immediate)
-                            }
+                            self.setSearchRows(query: query, serverEntries: entries, messages: messages, hasEarlier: !(result?.completed ?? true))
                             
                             if !self.didSetReady {
                                 self.didSetReady = true
@@ -674,17 +726,15 @@ public final class ChatInlineSearchResultsListComponent: Component {
                             }
                         }))
                     }
+                } else if previousComponent?.archiveHits != component.archiveHits, let current = self.contentsState {
+                    // Local updates do not restart the server subscriber or
+                    // lose the pagination anchor, including when access ends.
+                    self.setSearchRows(query: query, serverEntries: current.entries, messages: current.messages, hasEarlier: current.hasEarlier)
                 }
             case let .monoforumChats(query):
                 let _ = query
                 
-                if previousComponent?.contents != component.contents {
-                    self.tagContents?.disposable?.dispose()
-                    self.tagContents = nil
-                    
-                    self.searchContents?.disposable?.dispose()
-                    self.searchContents = nil
-                    
+                if scopeChanged {
                     let disposable = MetaDisposable()
                     self.searchContents = (nil, disposable)
                     
@@ -696,8 +746,8 @@ public final class ChatInlineSearchResultsListComponent: Component {
                     }
                     
                     disposable.set((savedPeers
-                    |> deliverOnMainQueue).startStrict(next: { [weak self] chatList in
-                        guard let self else {
+                    |> deliverOnMainQueue).startStrict(next: { [weak self, weak disposable] chatList in
+                        guard let self, let disposable, self.searchContents?.disposable === disposable else {
                             return
                         }
                         
@@ -825,6 +875,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
             if let contentsState = self.contentsState, self.contentsState != self.appliedContentsState {
                 let previousContentsState = self.appliedContentsState
                 self.appliedContentsState = self.contentsState
+                let selectionScopeId = self.selectionScopeId
                 
                 let chatListNodeInteraction: ChatListNodeInteraction
                 if let current = self.chatListNodeInteraction {
@@ -847,15 +898,20 @@ public final class ChatInlineSearchResultsListComponent: Component {
                         additionalCategorySelected: { _ in
                         },
                         messageSelected: { [weak self] peer, _, message, _ in
-                            guard let self, let component = self.component else {
+                            guard let self, let component = self.component, self.selectionScopeId == selectionScopeId else {
                                 return
                             }
                             self.listNode.clearHighlightAnimated(true)
                             
                             if case .monoforumChats = component.contents {
+                                guard self.contentsState?.entries.contains(where: { entry in
+                                    guard case let .chat(item) = entry else { return false }
+                                    return item.renderedPeer.peerId == peer.id
+                                }) == true else { return }
                                 component.peerSelected(peer)
                             } else {
-                                component.messageSelected(message)
+                                guard let current = self.contentsState?.messages.first(where: { $0.index == message.index && $0.stableVersion == message.stableVersion }) else { return }
+                                component.messageSelected(current)
                             }
                         },
                         groupSelected: { _ in
@@ -955,7 +1011,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
                     searchTextHighightState = query.lowercased()
                 }
                 
-                var allUpdated = false
+                var allUpdated = scopeChanged
                 if chatListNodeInteraction.searchTextHighightState != searchTextHighightState {
                     chatListNodeInteraction.searchTextHighightState = searchTextHighightState
                     allUpdated = true
@@ -976,7 +1032,10 @@ public final class ChatInlineSearchResultsListComponent: Component {
                     allUpdated: allUpdated
                 )
                 
-                let displayMessagesHeader = contentsState.entries.count != contentsState.messages.count
+                let displayMessagesHeader = contentsState.entries.contains(where: { entry in
+                    if case .peer = entry { return true }
+                    return false
+                })
                 
                 let chatListPresentationData: ChatListPresentationData
                 if let current = self.currentChatListPresentationData, current.0 == component.presentation {
@@ -995,8 +1054,6 @@ public final class ChatInlineSearchResultsListComponent: Component {
                 }
                 
                 let listPresentationData = ItemListPresentationData(component.context.sharedContext.currentPresentationData.with({ $0 }))
-                let peerSelected = component.peerSelected
-                
                 let entryToItem: (Entry) -> ListViewItem = { [weak self] entry -> ListViewItem in
                     switch entry {
                     case let .peer(peer):
@@ -1016,16 +1073,29 @@ public final class ChatInlineSearchResultsListComponent: Component {
                             index: nil,
                             header: displayMessagesHeader ? ChatListSearchItemHeader(type: .chats, theme: listPresentationData.theme, strings: listPresentationData.strings) : nil,
                             action: { [weak self] peer in
-                                self?.listNode.clearHighlightAnimated(true)
-                                
-                                if case let .peer(peer?, _) = peer {
-                                    peerSelected(peer)
-                                }
+                                guard let self, self.selectionScopeId == selectionScopeId,
+                                      case let .peer(peer?, _) = peer,
+                                      self.contentsState?.entries.contains(.peer(peer)) == true else { return }
+                                self.listNode.clearHighlightAnimated(true)
+                                self.component?.peerSelected(peer)
                             },
                             animationCache: component.context.animationCache,
                             animationRenderer: component.context.animationRenderer
                         )
-                    case let .message(message):
+                    case let .archived(hit):
+                        let date = DateFormatter.localizedString(from: Date(timeIntervalSince1970: TimeInterval(hit.index.timestamp)), dateStyle: .short, timeStyle: .short)
+                        return ItemListDisclosureItem(
+                            presentationData: listPresentationData, systemStyle: .glass,
+                            title: String(hit.text.prefix(160)), label: "Архив · " + date, labelStyle: .detailText,
+                            sectionId: 0, style: .plain, action: { [weak self] in
+                                guard let self, let component = self.component, self.selectionScopeId == selectionScopeId,
+                                      component.archiveHits.contains(hit),
+                                      self.contentsState?.entries.contains(.archived(hit)) == true else { return }
+                                self.listNode.clearHighlightAnimated(true)
+                                component.archiveSelected(hit.index.id)
+                            }
+                        )
+                    case let .message(message, hidden):
                         var effectiveAuthor: EnginePeer?
                         
                         if let forwardInfo = message.forwardInfo {
@@ -1099,7 +1169,8 @@ public final class ChatInlineSearchResultsListComponent: Component {
                             header: displayMessagesHeader ? ChatListSearchItemHeader(type: .messages(location: nil), theme: listPresentationData.theme, strings: listPresentationData.strings) : nil,
                             enabledContextActions: nil,
                             hiddenOffset: false,
-                            interaction: chatListNodeInteraction
+                            interaction: chatListNodeInteraction,
+                            ayuMessageFilterPlaceholder: hidden ? "Сообщение скрыто фильтром" : nil
                         )
                     case let .chat(item):
                         return ChatListItem(
@@ -1161,10 +1232,11 @@ public final class ChatInlineSearchResultsListComponent: Component {
                 }
                 self.hintAnimateListTransition = false
                 
-                if previousComponent == nil, let initialScrollingState = component.initialScrollingState {
+                if let initialScrollingState = self.pendingScroll {
                     var index = 0
                     for entry in contentsState.entries {
-                        if entry.id == initialScrollingState.entryId {
+                        if entry.messageId == initialScrollingState.messageId {
+                            self.pendingScroll = nil
                             scrollToItem = ListViewScrollToItem(
                                 index: index,
                                 position: .top(initialScrollingState.entryOffset),
@@ -1172,6 +1244,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
                                 curve: .Default(duration: nil),
                                 directionHint: .Up
                             )
+                            break
                         }
                         index += 1
                     }
@@ -1201,7 +1274,15 @@ public final class ChatInlineSearchResultsListComponent: Component {
                     options: listTransactionOptions,
                     scrollToItem: scrollToItem,
                     updateSizeAndInsets: nil,
-                    updateOpaqueState: contentsState.id
+                    updateOpaqueState: contentsState.id,
+                    completion: { [weak self, id = contentsState.id] displayed in
+                        // Replacing snapshots with real messages can leave the
+                        // visible range unchanged. ListView skips its callback
+                        // in that case. The pagination anchor suppresses repeats.
+                        guard let self, let contents = self.contentsState, contents.id == id,
+                              case .search = contents.contentId, contents.hasEarlier else { return }
+                        self.listNode.displayedItemRangeChanged(displayed, id)
+                    }
                 )
                 
                 switch component.contents {

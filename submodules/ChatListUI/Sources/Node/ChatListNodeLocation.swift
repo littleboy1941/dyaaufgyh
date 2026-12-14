@@ -35,6 +35,78 @@ public struct ChatListNodeViewUpdate {
     }
 }
 
+public struct AyuChatListPreviewFilters {
+    let matcher: AyuMessageFilterMatcher
+    let albums: [EngineMessage.Id: [EngineMessage]]
+}
+
+// Only read local groups. A topic, collapsed community or archive often supplies just the
+// last member of an album, even when its caption is already present in the database.
+public func ayuLocalMessageAlbums(account: Account, messages: [EngineMessage]) -> Signal<[EngineMessage.Id: [EngineMessage]], NoError> {
+    var ids = Set<EngineMessage.Id>()
+    for message in messages where message.groupingKey != nil && message.ayuCanFilterContent {
+        ids.insert(message.id)
+    }
+    guard !ids.isEmpty else {
+        return .single([:])
+    }
+    return account.postbox.combinedView(keys: ids.map { .messageGroup(id: $0) })
+    |> map { views -> [EngineMessage.Id: [EngineMessage]] in
+        var albums: [EngineMessage.Id: [EngineMessage]] = [:]
+        for id in ids {
+            if let group = views.views[.messageGroup(id: id)] as? MessageGroupView, group.messages.count > 1 {
+                albums[id] = group.messages.map(EngineMessage.init)
+            }
+        }
+        return albums
+    }
+}
+
+// A search page can contain just the uncaptioned photo. Include local siblings
+// in the evaluation without adding them to the result count or opening media.
+public func ayuSearchHiddenMessageIds(account: Account, messages: [EngineMessage], matcher: AyuMessageFilterMatcher?, deletedIds: Set<EngineMessage.Id> = [], deletedGlobalIds: Set<Int32> = []) -> Signal<Set<EngineMessage.Id>, NoError> {
+    guard let matcher, !messages.isEmpty else {
+        return .single([])
+    }
+    return ayuLocalMessageAlbums(account: account, messages: messages)
+    |> deliverOn(ayuSearchEvaluationQueue)
+    |> map { albums -> Set<EngineMessage.Id> in
+        var evaluation = AyuMessageFilterEvaluation(matcher: matcher)
+        return evaluation.hiddenMessageIds(in: messages, localAlbums: albums, ignoreSibling: { id in
+            return deletedIds.contains(id) || (id.namespace == Namespaces.Message.Cloud && deletedGlobalIds.contains(id.id))
+        })
+    }
+    |> distinctUntilChanged
+}
+
+private let ayuSearchEvaluationQueue = Queue(name: "Goldagram.SearchFilterEvaluation", qos: .userInitiated)
+
+/// Deliver each list window with the rules and locally available album captions for that window.
+public func ayuChatListPreviewUpdates<Request>(context: AccountContext, location: ChatListControllerLocation, mode: ChatListNodeMode, updates: Signal<(ChatListNodeViewUpdate, Request), NoError>) -> Signal<(ChatListNodeViewUpdate, Request, AyuChatListPreviewFilters?), NoError> {
+    let matcher = ayuChatListPreviewMatcher(context: context, location: location, mode: mode)
+    // Both an edited caption and a rule toggle can reuse the same view. Only
+    // the first delivery of that view can carry its scroll request.
+    let windows = updates |> map { update, request in
+        return (update, request, Atomic(value: true))
+    }
+    return combineLatest(windows, matcher)
+    |> mapToSignal { pair, matcher -> Signal<(ChatListNodeViewUpdate, Request, AyuChatListPreviewFilters?), NoError> in
+        let (update, request, first) = pair
+        func currentUpdate() -> ChatListNodeViewUpdate {
+            return first.swap(false) ? update : ChatListNodeViewUpdate(list: update.list, type: .Generic, scrollPosition: nil)
+        }
+        guard let matcher else {
+            return .single((currentUpdate(), request, nil))
+        }
+        var anchors = update.list.items.compactMap { $0.messages.count == 1 ? $0.messages.first : nil }
+        anchors.append(contentsOf: update.list.groupItems.compactMap { $0.topMessage })
+        return ayuLocalMessageAlbums(account: context.account, messages: anchors)
+        |> map { albums -> (ChatListNodeViewUpdate, Request, AyuChatListPreviewFilters?) in
+            return (currentUpdate(), request, AyuChatListPreviewFilters(matcher: matcher, albums: albums))
+        }
+    }
+}
+
 private func communityPeerId(item: EngineChatList.Item) -> EnginePeer.Id? {
     guard case let .chatList(peerId) = item.id else {
         return nil
@@ -56,39 +128,34 @@ private func filteredCommunityChatListItems(_ items: [EngineChatList.Item]) -> [
     }
 }
 
-private func chatListNodeViewUpdateWithCommunitySummaries(account: Account, update: ChatListNodeViewUpdate) -> Signal<ChatListNodeViewUpdate, NoError> {
+func ayuShowsChatListPromotion(_ content: EngineChatList.AdditionalItem.PromoInfo.Content, disableAds: Bool) -> Bool {
+    // A public service announcement is not a proxy sponsor.
+    return !disableAds || content != .proxy
+}
+
+private func chatListNodeViewUpdateForDisplay(account: Account, update: ChatListNodeViewUpdate) -> Signal<ChatListNodeViewUpdate, NoError> {
     let baseItems = filteredCommunityChatListItems(update.list.items)
-    let baseList = EngineChatList(
-        items: baseItems,
-        groupItems: update.list.groupItems,
-        additionalItems: update.list.additionalItems,
-        hasEarlier: update.list.hasEarlier,
-        hasLater: update.list.hasLater,
-        isLoading: update.list.isLoading
-    )
-    let baseUpdate = ChatListNodeViewUpdate(list: baseList, type: update.type, scrollPosition: update.scrollPosition)
-
-    let communityIds = baseItems.compactMap { item in
-        return communityPeerId(item: item)
-    }
+    let communityIds = baseItems.compactMap(communityPeerId)
+    let communitySummaries: Signal<[EnginePeer.Id: CommunityChatListItemSummary], NoError>
     if communityIds.isEmpty {
-        return .single(baseUpdate)
+        communitySummaries = .single([:])
+    } else {
+        communitySummaries = communityChatListItemSummaries(postbox: account.postbox, communityIds: communityIds)
     }
 
-    var isFirstSummary = true
-    return communityChatListItemSummaries(postbox: account.postbox, communityIds: communityIds)
-    |> map { summaries -> ChatListNodeViewUpdate in
-        let updatedType: ViewUpdateType
-        let updatedScrollPosition: ChatListNodeViewScrollPosition?
-        if isFirstSummary {
-            updatedType = update.type
-            updatedScrollPosition = update.scrollPosition
-            isFirstSummary = false
-        } else {
-            updatedType = .Generic
-            updatedScrollPosition = nil
-        }
+    let hidesProxyPromo: Signal<Bool, NoError>
+    if !update.list.additionalItems.contains(where: { $0.promoInfo.content == .proxy }) {
+        hidesProxyPromo = .single(false)
+    } else {
+        hidesProxyPromo = TelegramEngine(account: account).data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> map { $0.disableAds }
+        |> distinctUntilChanged
+    }
 
+    let isFirstUpdate = Atomic(value: true)
+    return combineLatest(communitySummaries, hidesProxyPromo)
+    |> map { summaries, hidesProxyPromo -> ChatListNodeViewUpdate in
+        let isFirst = isFirstUpdate.swap(false)
         let items = baseItems.map { item -> EngineChatList.Item in
             guard let communityId = communityPeerId(item: item), let summary = summaries[communityId], summary.hasLinkedPeers else {
                 return item
@@ -99,13 +166,13 @@ private func chatListNodeViewUpdateWithCommunitySummaries(account: Account, upda
 
         let list = EngineChatList(
             items: items,
-            groupItems: baseList.groupItems,
-            additionalItems: baseList.additionalItems,
-            hasEarlier: baseList.hasEarlier,
-            hasLater: baseList.hasLater,
-            isLoading: baseList.isLoading
+            groupItems: update.list.groupItems,
+            additionalItems: update.list.additionalItems.filter { ayuShowsChatListPromotion($0.promoInfo.content, disableAds: hidesProxyPromo) },
+            hasEarlier: update.list.hasEarlier,
+            hasLater: update.list.hasLater,
+            isLoading: update.list.isLoading
         )
-        return ChatListNodeViewUpdate(list: list, type: updatedType, scrollPosition: updatedScrollPosition)
+        return ChatListNodeViewUpdate(list: list, type: isFirst ? update.type : .Generic, scrollPosition: isFirst ? update.scrollPosition : nil)
     }
 }
 
@@ -246,7 +313,7 @@ public func chatListViewForLocation(chatListLocation: ChatListControllerLocation
                 return ChatListNodeViewUpdate(list: EngineChatList(view, accountPeerId: accountPeerId), type: updateType, scrollPosition: nil)
             }
             |> mapToSignal { update -> Signal<ChatListNodeViewUpdate, NoError> in
-                return chatListNodeViewUpdateWithCommunitySummaries(account: account, update: update)
+                return chatListNodeViewUpdateForDisplay(account: account, update: update)
             }
         case let .navigation(index, _):
             guard case let .chatList(index) = index else {
@@ -265,7 +332,7 @@ public func chatListViewForLocation(chatListLocation: ChatListControllerLocation
                 return ChatListNodeViewUpdate(list: EngineChatList(view, accountPeerId: accountPeerId), type: genericType, scrollPosition: nil)
             }
             |> mapToSignal { update -> Signal<ChatListNodeViewUpdate, NoError> in
-                return chatListNodeViewUpdateWithCommunitySummaries(account: account, update: update)
+                return chatListNodeViewUpdateForDisplay(account: account, update: update)
             }
         case let .scroll(index, sourceIndex, scrollPosition, animated, _):
             guard case let .chatList(index) = index else {
@@ -288,7 +355,7 @@ public func chatListViewForLocation(chatListLocation: ChatListControllerLocation
                 return ChatListNodeViewUpdate(list: EngineChatList(view, accountPeerId: accountPeerId), type: genericType, scrollPosition: scrollPosition)
             }
             |> mapToSignal { update -> Signal<ChatListNodeViewUpdate, NoError> in
-                return chatListNodeViewUpdateWithCommunitySummaries(account: account, update: update)
+                return chatListNodeViewUpdateForDisplay(account: account, update: update)
             }
         }
     case let .forum(peerId):
@@ -419,8 +486,9 @@ public func chatListViewForLocation(chatListLocation: ChatListControllerLocation
         let interfaceStateKey: PostboxViewKey = .chatInterfaceState(peerId: peerId)
         
         var isFirst = true
-        return account.postbox.combinedView(keys: [viewKey, interfaceStateKey])
-        |> map { views -> ChatListNodeViewUpdate in
+        let selection: Signal<AyuSavedTopicSelection?, NoError> = peerId == account.peerId ? ayuSavedTopicSelection(account: account) : .single(nil)
+        return combineLatest(account.postbox.combinedView(keys: [viewKey, interfaceStateKey]), selection)
+        |> map { views, selected -> ChatListNodeViewUpdate in
             guard let view = views.views[viewKey] as? MessageHistorySavedMessagesIndexView else {
                 preconditionFailure()
             }
@@ -438,6 +506,10 @@ public func chatListViewForLocation(chatListLocation: ChatListControllerLocation
              
             var items: [EngineChatList.Item] = []
             for item in view.items {
+                // An unavailable label matches no topics. Only clearing it restores every row.
+                if let selected, !selected.threadIds.contains(item.id) {
+                    continue
+                }
                 guard let sourcePeer = item.peer else {
                     continue
                 }

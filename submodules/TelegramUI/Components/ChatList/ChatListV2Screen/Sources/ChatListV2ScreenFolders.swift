@@ -25,6 +25,9 @@ extension ChatListV2Screen {
     func reloadFolders() -> Disposable {
         let accountPeerId = self.context.account.peerId
         var filterItems = chatListFilterItems(context: self.context)
+        let folderAppearance = self.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> map { ($0.ayuAllChatsPosition, $0.localFolderLabels, $0.hideFolderUnreadBadges, AyuFolderOptions($0)) }
+        |> distinctUntilChanged(isEqual: { $0 == $1 })
         if ChatListV2DebugSwitches.fakeFolders {
             filterItems = filterItems
             |> map { count, items -> (Int, [(ChatListFilter, Int, Bool)]) in
@@ -43,37 +46,42 @@ extension ChatListV2Screen {
         return (combineLatest(queue: .mainQueue(),
             filterItems,
             self.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: accountPeerId)),
-            self.context.engine.data.get(TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false))
+            self.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false)),
+            folderAppearance
         )
-        |> deliverOnMainQueue).startStrict(next: { [weak self] countAndFilterItems, accountPeer, limits in
+        |> deliverOnMainQueue).startStrict(next: { [weak self] countAndFilterItems, accountPeer, limits, folderAppearance in
             guard let self else {
                 return
             }
             let emissionToken = self.folderEmissionTokens.take()
             let isPremium = accountPeer?.isPremium
             self.isPremium = isPremium ?? false
+            let (allChatsPosition, localLabels, hideFolderUnreadBadges, options) = folderAppearance
+            let filtersLimit = ayuChatListFolderLimit(isPremium: isPremium, position: allChatsPosition, maxFolders: limits.maxFoldersCount)
+            self.shared.ayuFolderOptions = options
 
             var tabEntries: [ChatListFilterTabEntry] = []
             var items: [ChatListV2FolderId] = []
             var filters: [Int32: ChatListFilter] = [:]
-            for (filter, unreadCount, hasUnmutedUnread) in countAndFilterItems.1 {
+            let tabItems = ayuOrderedChatListFilterItems(countAndFilterItems.1, position: allChatsPosition, folderLimit: filtersLimit)
+            for (filter, unreadCount, hasUnmutedUnread) in tabItems {
                 switch filter {
                 case .allChats:
-                    if let isPremium, !isPremium && tabEntries.count > 0 {
-                        tabEntries.insert(.all(unreadCount: 0), at: 0)
-                    } else {
-                        tabEntries.append(.all(unreadCount: 0))
-                    }
+                    tabEntries.append(.all(unreadCount: 0))
                     items.append(.all)
-                case let .filter(id, title, _, _):
-                    tabEntries.append(.filter(id: id, text: title, unread: ChatListFilterTabEntryUnreadCount(value: unreadCount, hasUnmuted: hasUnmutedUnread)))
+                case let .filter(id, title, emoticon, _):
+                    let local = localLabels[id]
+                    let fullTitle = local?.replacing(title) ?? title
+                    let displayTitle = options.title(fullTitle, emoticon: emoticon)
+                    let unread = ChatListFilterTabEntryUnreadCount(value: unreadCount, hasUnmuted: hasUnmutedUnread, hidesBadge: hideFolderUnreadBadges || (options.hideMutedBadges && !hasUnmutedUnread))
+                    tabEntries.append(.filter(id: id, text: fullTitle, unread: unread, appearance: .init(title: displayTitle, color: local?.color(for: title))))
                     items.append(.filter(id))
                     filters[id] = filter
                 }
             }
-            let order = chatListV2FolderOrder(items: items, isPremium: isPremium)
+            let order = chatListV2FolderOrder(items: items, isPremium: allChatsPosition == nil ? isPremium : nil)
             let first: ChatListV2FolderId
-            switch countAndFilterItems.1.first?.0 ?? .allChats {
+            switch (allChatsPosition == nil ? countAndFilterItems.1 : tabItems).first?.0 ?? .allChats {
             case .allChats:
                 first = .all
             case let .filter(id, _, _, _):
@@ -81,10 +89,10 @@ extension ChatListV2Screen {
             }
             let previousOrder = self.shared.folders?.order ?? []
             let wasInitialized = self.shared.folders != nil
-            let selected = chatListV2ResolvedFolderSelection(selected: wasInitialized ? self.shared.selectedFolder : nil, previousOrder: previousOrder, order: order, first: first)
-            let selectionChanged = selected != self.shared.selectedFolder
-            let filtersLimit = isPremium == false ? limits.maxFoldersCount : nil
             let folders = ChatListV2FolderState(order: order, filters: filters, tabEntries: tabEntries, limit: filtersLimit)
+            let selectable = Array(order.prefix(folders.maxIndex + 1))
+            let selected = chatListV2ResolvedFolderSelection(selected: wasInitialized ? self.shared.selectedFolder : nil, previousOrder: previousOrder, order: selectable, first: first)
+            let selectionChanged = selected != self.shared.selectedFolder
 
             if selectionChanged && wasInitialized {
                 // The selected folder is gone: the tabs switch as a tap would, among the folders as they were (its page and
@@ -98,7 +106,7 @@ extension ChatListV2Screen {
                         return
                     }
                     let current = self.shared.selectedFolder
-                    self.shared.updateFolders(folders, selected: folders.order.contains(current) ? current : selected)
+                    self.shared.updateFolders(folders, selected: selectable.contains(current) ? current : selected)
                     self.shared.onFoldersUpdated?(.immediate)
                 }
                 if let switchToFolder = self.shared.switchToFolder {
@@ -250,6 +258,7 @@ extension ChatListV2Screen {
                 let id: HorizontalTabsComponent.Tab.Id
                 let title: HorizontalTabsComponent.Tab.Title
                 var badge: HorizontalTabsComponent.Tab.Badge?
+                var accessibilityLabel: String?
                 var accessibilityValue: String?
                 var isMainTab = false
                 switch entry {
@@ -257,12 +266,15 @@ extension ChatListV2Screen {
                     id = Int32.min
                     title = HorizontalTabsComponent.Tab.Title(text: presentationData.strings.ChatList_Tabs_All, entities: [], enableAnimations: false)
                     isMainTab = true
-                case let .filter(idValue, text, unread):
+                case let .filter(idValue, fullTitle, unread, appearance):
                     id = AnyHashable(idValue)
-                    title = HorizontalTabsComponent.Tab.Title(text: text.text, entities: text.entities, enableAnimations: text.enableAnimations)
-                    if unread.value != 0 {
-                        badge = HorizontalTabsComponent.Tab.Badge(title: "\(unread.value)", isAccent: unread.hasUnmuted)
-                        accessibilityValue = presentationData.strings.VoiceOver_Chat_UnreadMessages(Int32(clamping: unread.value))
+                    accessibilityLabel = fullTitle.text
+                    let text = appearance?.title ?? fullTitle
+                    let color = appearance?.color.map { self.context.peerNameColors.getChatFolderTag($0, dark: presentationData.theme.overallDarkAppearance).main }
+                    title = HorizontalTabsComponent.Tab.Title(text: text.text, entities: text.entities, enableAnimations: text.enableAnimations, indicatorColor: color)
+                    if unread.badgeValue > 0 {
+                        badge = HorizontalTabsComponent.Tab.Badge(title: "\(unread.badgeValue)", isAccent: unread.hasUnmuted)
+                        accessibilityValue = presentationData.strings.VoiceOver_Chat_UnreadMessages(Int32(clamping: unread.badgeValue))
                     }
                 }
                 let folderId = ChatListV2FolderId(entry.id)
@@ -274,7 +286,7 @@ extension ChatListV2Screen {
                         guard let self, let folders = self.shared.folders else {
                             return
                         }
-                        if folders.isLocked(folderId, isPremium: self.context.isPremium) {
+                        if folders.isLocked(folderId) {
                             self.displayFolderLimit()
                         } else {
                             self.selectTab(id: entry.id)
@@ -284,13 +296,14 @@ extension ChatListV2Screen {
                         guard let self, let folders = self.shared.folders else {
                             return
                         }
-                        self.tabContextGesture(id: folderId.filterId, sourceView: sourceView, gesture: gesture, keepInPlace: false, isDisabled: folders.isLocked(folderId, isPremium: self.context.isPremium))
+                        self.tabContextGesture(id: folderId.filterId, sourceView: sourceView, gesture: gesture, keepInPlace: false, isDisabled: folders.isLocked(folderId))
                     },
                     deleteAction: (!isEditing || isMainTab) ? nil : { [weak self] in
                         if let filterId = folderId.filterId {
                             self?.askForFolderRemoval(id: filterId)
                         }
                     },
+                    accessibilityLabel: accessibilityLabel,
                     accessibilityValue: accessibilityValue,
                     deleteAccessibilityLabel: presentationData.strings.Common_Delete,
                     contextAccessibilityLabel: presentationData.strings.Common_More
@@ -432,18 +445,6 @@ extension ChatListV2Screen {
         guard self.isReorderingFolders || self.shared.currentPageData.interactionHost.currentState.editing else {
             return false
         }
-        var reorderedFilterIds: [Int32]?
-        if let reorderedItemIds = self.componentView?.headerHost?.tabsView?.reorderedItemIds {
-            reorderedFilterIds = reorderedItemIds.compactMap { item -> Int32? in
-                guard let value = item.base as? Int32 else {
-                    return nil
-                }
-                if value == Int32.min {
-                    return 0
-                }
-                return value
-            }
-        }
         let completion: () -> Void = { [weak self] in
             guard let self else {
                 return
@@ -453,23 +454,8 @@ extension ChatListV2Screen {
             (self.parent as? TabBarController)?.updateIsTabBarEnabled(true, transition: .animated(duration: 0.2, curve: .easeInOut))
             self.headerContentUpdated(transition: .animated(duration: 0.2, curve: .easeInOut))
         }
-        if let reorderedFilterIds {
-            let _ = (self.context.engine.peers.updateChatListFiltersInteractively { stateFilters in
-                var updatedFilters: [ChatListFilter] = []
-                for id in reorderedFilterIds {
-                    if let index = stateFilters.firstIndex(where: { $0.id == id }) {
-                        updatedFilters.append(stateFilters[index])
-                    }
-                }
-                updatedFilters.append(contentsOf: stateFilters.compactMap { filter -> ChatListFilter? in
-                    if !updatedFilters.contains(where: { $0.id == filter.id }) {
-                        return filter
-                    } else {
-                        return nil
-                    }
-                })
-                return updatedFilters
-            }
+        if let tabs = self.componentView?.headerHost?.tabsView, let folders = self.shared.folders {
+            let _ = (updateChatListFolderTabOrder(context: self.context, tabs: tabs, entries: folders.tabEntries, limit: folders.limit)
             |> deliverOnMainQueue).startStandalone(completed: {
                 completion()
             })

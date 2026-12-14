@@ -6,6 +6,10 @@ import MtProtoKit
 
 private typealias SignalKitTimer = SwiftSignalKit.Timer
 
+struct AccountPresencePolicy: Equatable {
+    let keepOnline: Bool
+    let returnOfflineAfterSend: Bool
+}
 
 private final class AccountPresenceManagerImpl {
     private let queue: Queue
@@ -15,22 +19,31 @@ private final class AccountPresenceManagerImpl {
     private var shouldKeepOnlinePresenceDisposable: Disposable?
     private let currentRequestDisposable = MetaDisposable()
     private var onlineTimer: SignalKitTimer?
-    
-    private var wasOnline: Bool = false
-    
-    init(queue: Queue, shouldKeepOnlinePresence: Signal<Bool, NoError>, network: Network) {
+    private var offlineAfterSendTimer: SignalKitTimer?
+    private var pendingOfflineAfterSend = false
+    private var lastOfflineRequestTime: TimeInterval?
+    private var updatingPresence = false
+    private var policy = AccountPresencePolicy(keepOnline: false, returnOfflineAfterSend: false)
+
+    init(queue: Queue, policy: Signal<AccountPresencePolicy, NoError>, network: Network) {
         self.queue = queue
         self.network = network
         
-        self.shouldKeepOnlinePresenceDisposable = (shouldKeepOnlinePresence
+        self.shouldKeepOnlinePresenceDisposable = (policy
         |> distinctUntilChanged
         |> deliverOn(self.queue)).start(next: { [weak self] value in
             guard let `self` = self else {
                 return
             }
-            if self.wasOnline != value {
-                self.wasOnline = value
-                self.updatePresence(value)
+            let wasOnline = self.policy.keepOnline
+            self.policy = value
+            if !value.returnOfflineAfterSend || value.keepOnline {
+                self.pendingOfflineAfterSend = false
+                self.offlineAfterSendTimer?.invalidate()
+                self.offlineAfterSendTimer = nil
+            }
+            if wasOnline != value.keepOnline {
+                self.updatePresence(value.keepOnline)
             }
         })
     }
@@ -40,8 +53,41 @@ private final class AccountPresenceManagerImpl {
         self.shouldKeepOnlinePresenceDisposable?.dispose()
         self.currentRequestDisposable.dispose()
         self.onlineTimer?.invalidate()
+        self.offlineAfterSendTimer?.invalidate()
     }
-    
+
+    func acknowledgedCloudSend() {
+        guard self.policy.returnOfflineAfterSend, !self.policy.keepOnline else {
+            return
+        }
+        self.pendingOfflineAfterSend = true
+        self.sendOfflineAfterAcknowledgementIfNeeded()
+    }
+
+    private func sendOfflineAfterAcknowledgementIfNeeded() {
+        guard self.pendingOfflineAfterSend, !self.updatingPresence, self.offlineAfterSendTimer == nil else {
+            return
+        }
+        if let lastOfflineRequestTime = self.lastOfflineRequestTime {
+            let remaining = 1.0 - (ProcessInfo.processInfo.systemUptime - lastOfflineRequestTime)
+            if remaining > 0.0 {
+                // Keep a trailing request for acknowledgements that arrived after the previous offline request.
+                let timer = SignalKitTimer(timeout: remaining, repeat: false, completion: { [weak self] in
+                    guard let self else {
+                        return
+                    }
+                    self.offlineAfterSendTimer = nil
+                    self.sendOfflineAfterAcknowledgementIfNeeded()
+                }, queue: self.queue)
+                self.offlineAfterSendTimer = timer
+                timer.start()
+                return
+            }
+        }
+        self.pendingOfflineAfterSend = false
+        self.updatePresence(false)
+    }
+
     private func updatePresence(_ isOnline: Bool) {
         let request: Signal<Api.Bool, MTRpcError>
         if isOnline {
@@ -57,8 +103,10 @@ private final class AccountPresenceManagerImpl {
         } else {
             self.onlineTimer?.invalidate()
             self.onlineTimer = nil
+            self.lastOfflineRequestTime = ProcessInfo.processInfo.systemUptime
             request = self.network.request(Api.functions.account.updateStatus(offline: .boolTrue))
         }
+        self.updatingPresence = true
         self.isPerformingUpdate.set(true)
         self.currentRequestDisposable.set((request
         |> `catch` { _ -> Signal<Api.Bool, NoError> in
@@ -68,7 +116,9 @@ private final class AccountPresenceManagerImpl {
             guard let strongSelf = self else {
                 return
             }
+            strongSelf.updatingPresence = false
             strongSelf.isPerformingUpdate.set(false)
+            strongSelf.sendOfflineAfterAcknowledgementIfNeeded()
         }))
     }
 }
@@ -77,11 +127,17 @@ final class AccountPresenceManager {
     private let queue = Queue()
     private let impl: QueueLocalObject<AccountPresenceManagerImpl>
     
-    init(shouldKeepOnlinePresence: Signal<Bool, NoError>, network: Network) {
+    init(policy: Signal<AccountPresencePolicy, NoError>, network: Network) {
         let queue = self.queue
         self.impl = QueueLocalObject(queue: self.queue, generate: {
-            return AccountPresenceManagerImpl(queue: queue, shouldKeepOnlinePresence: shouldKeepOnlinePresence, network: network)
+            return AccountPresenceManagerImpl(queue: queue, policy: policy, network: network)
         })
+    }
+
+    func acknowledgedCloudSend() {
+        self.impl.with { impl in
+            impl.acknowledgedCloudSend()
+        }
     }
     
     func isPerformingUpdate() -> Signal<Bool, NoError> {

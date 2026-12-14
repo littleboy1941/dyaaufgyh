@@ -920,7 +920,7 @@ func infoItems(
         }
     }
     
-    if let peer = data.peer, let members = data.members, case let .shortList(_, memberList) = members {
+    if let peer = data.peer, let memberList = data.displayedShortMembers {
         var canAddMembers = false
         if case let .legacyGroup(group) = data.peer {
             switch group.role {

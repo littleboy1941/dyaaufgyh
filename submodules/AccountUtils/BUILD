@@ -13,6 +13,7 @@ swift_library(
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
         "//submodules/TelegramCore:TelegramCore",
         "//submodules/AccountContext:AccountContext",
+        "//submodules/TelegramUI/Components/Settings/SettingsModel",
         "//submodules/TelegramUIPreferences:TelegramUIPreferences",
     ],
     visibility = [

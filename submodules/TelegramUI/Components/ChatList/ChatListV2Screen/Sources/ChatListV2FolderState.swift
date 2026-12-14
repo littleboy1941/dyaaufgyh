@@ -30,7 +30,7 @@ struct ChatListV2FolderState {
                 if case .all = id {
                     return nil
                 }
-            case let .filter(entryId, _, _):
+            case let .filter(entryId, _, _, _):
                 if case .filter(entryId) = id {
                     return index
                 }
@@ -41,8 +41,8 @@ struct ChatListV2FolderState {
     }
 
     /// A folder past a non-premium account's limit.
-    func isLocked(_ id: ChatListV2FolderId, isPremium: Bool) -> Bool {
-        guard let limit = self.limit, !isPremium, let index = self.folderIndex(id) else {
+    func isLocked(_ id: ChatListV2FolderId) -> Bool {
+        guard let limit = self.limit, let index = self.folderIndex(id) else {
             return false
         }
         return index >= Int(limit)

@@ -1612,12 +1612,19 @@ func openResolvedUrlImpl(
                     return false
                 }
             }
-            |> deliverOnMainQueue).startStandalone(next: { [navigationController] exists in
+            |> deliverOnMainQueue).startStandalone(next: { [weak navigationController] exists in
                 if exists {
-                    let storyContent = SingleStoryContentContextImpl(context: context, storyId: EngineStoryId(peerId: peerId, id: id), readGlobally: true)
-                    let _ = (storyContent.state
-                    |> take(1)
-                    |> deliverOnMainQueue).startStandalone(next: { [weak navigationController] _ in
+                    guard let navigationController, let parentController = navigationController.topViewController as? ViewController else {
+                        return
+                    }
+                    let storyId = EngineStoryId(peerId: peerId, id: id)
+                    // The viewer's Back action passes the exact story it is returning to.
+                    let isReturning = parentController is StoryContainerScreen && (contentContext as? EngineStoryId) == storyId
+                    let _ = (StoryContainerScreen.ayuSingleStoryContent(context: context, storyId: storyId, confirmFrom: isReturning ? nil : parentController, progressPause: contentContext as? StoryProgressPauseContext)
+                    |> deliverOnMainQueue).startStandalone(next: { [weak navigationController, weak parentController] storyContent in
+                        guard let navigationController, let parentController, navigationController.topViewController === parentController else {
+                            return
+                        }
                         let transitionIn: StoryContainerScreen.TransitionIn? = nil
                         
                         let storyContainerScreen = StoryContainerScreen(
@@ -1630,7 +1637,7 @@ func openResolvedUrlImpl(
                                 return transitionOut
                             }
                         )
-                        navigationController?.pushViewController(storyContainerScreen)
+                        navigationController.pushViewController(storyContainerScreen)
                         completion?()
                     })
                 } else {

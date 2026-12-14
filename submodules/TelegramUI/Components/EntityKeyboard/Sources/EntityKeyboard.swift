@@ -488,12 +488,14 @@ public final class EntityKeyboardComponent: Component {
                                 "saved": .saved,
                                 "recent": .recent,
                                 "liked": .liked,
-                                "premium": .premium
+                                "premium": .premium,
+                                EmojiPagerContentComponent.ayuLocalRecentStickerGroupId: .recent
                             ]
                             let titleMapping: [String: String] = [
                                 "saved": component.strings.Stickers_Favorites,
                                 "recent": component.strings.Stickers_Recent,
-                                "premium": component.strings.EmojiInput_PanelTitlePremium
+                                "premium": component.strings.EmojiInput_PanelTitlePremium,
+                                EmojiPagerContentComponent.ayuLocalRecentStickerGroupId: itemGroup.title ?? component.strings.Stickers_Recent
                             ]
                             if let icon = iconMapping[id], let title = titleMapping[id] {
                                 topStickerItems.append(EntityKeyboardTopPanelComponent.Item(

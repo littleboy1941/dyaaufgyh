@@ -112,9 +112,9 @@ private func requestEditMessageInternal(accountPeerId: PeerId, postbox: Postbox,
                 pendingMediaContent = content.content
             }
         }
-        return postbox.transaction { transaction -> (Peer?, Message?, SimpleDictionary<PeerId, Peer>) in
+        return postbox.transaction { transaction -> (Peer?, Message?, [Api.MessageEntity]?) in
             guard let message = transaction.getMessage(messageId) else {
-                return (nil, nil, SimpleDictionary())
+                return (nil, nil, nil)
             }
             
             for (_, file) in inlineStickers {
@@ -130,7 +130,7 @@ private func requestEditMessageInternal(accountPeerId: PeerId, postbox: Postbox,
                             if let _ = scheduleInfoAttribute {
                                 break
                             } else {
-                                return (nil, nil, SimpleDictionary())
+                                return (nil, nil, nil)
                             }
                     }
                 }
@@ -145,16 +145,21 @@ private func requestEditMessageInternal(accountPeerId: PeerId, postbox: Postbox,
                     }
                 }
             }
-            return (transaction.getPeer(messageId.peerId), message, peers)
+            let apiEntities = entities.map { attribute -> [Api.MessageEntity] in
+                guard messageId.namespace == Namespaces.Message.Cloud || messageId.namespace == Namespaces.Message.ScheduledCloud,
+                      richText == nil else {
+                    return apiTextAttributeEntities(attribute, associatedPeers: peers)
+                }
+                return ayuApiTextAttributeEntities(attribute, transaction: transaction, accountPeerId: accountPeerId, peerId: messageId.peerId, text: text, associatedPeers: peers)
+            }
+            return (transaction.getPeer(messageId.peerId), message, apiEntities)
         }
         |> mapError { _ -> RequestEditMessageInternalError in }
-        |> mapToSignal { peer, message, associatedPeers -> Signal<RequestEditMessageResult, RequestEditMessageInternalError> in
+        |> mapToSignal { peer, message, apiEntities -> Signal<RequestEditMessageResult, RequestEditMessageInternalError> in
             if let peer, let message, let inputPeer = apiInputPeer(peer) {
                 var flags: Int32 = 1 << 11
                 
-                var apiEntities: [Api.MessageEntity]?
-                if let entities {
-                    apiEntities = apiTextAttributeEntities(entities, associatedPeers: associatedPeers)
+                if apiEntities != nil {
                     flags |= Int32(1 << 3)
                 }
                 

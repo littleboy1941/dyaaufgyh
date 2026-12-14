@@ -388,6 +388,10 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     public let searching = ValuePromise<Bool>(false, ignoreRepeated: true)
     public let searchResultsCount = ValuePromise<Int32>(0, ignoreRepeated: true)
     let searchResult = Promise<(SearchMessagesResult, SearchMessagesState, SearchMessagesLocation)?>()
+    let ayuArchiveSearchDisposable = MetaDisposable()
+    var ayuArchiveSearchScope: ChatSearchState?
+    var ayuArchiveSearchHits: [AyuArchiveSearchHit] = []
+    let ayuArchiveSearchIndex = AyuArchiveSearchIndex()
     let loadingMessage = Promise<ChatLoadingMessageSubject?>(nil)
     let performingInlineSearch = ValuePromise<Bool>(false, ignoreRepeated: true)
     
@@ -419,6 +423,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     var editingUrlPreviewQueryState: (UrlPreviewState?, Disposable)?
     var replyMessageState: (EngineMessage.Id, Disposable)?
     var searchState: ChatSearchState?
+    private(set) var ayuSavedReactions: AyuSavedReactions?
     
     var shakeFeedback: HapticFeedback?
     
@@ -2009,6 +2014,19 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                 }
             }
             
+            if strongSelf.ayuSavedReactions != nil, message.areReactionsTags(accountPeerId: strongSelf.context.account.peerId) {
+                guard case let .reaction(value) = reaction, value != .stars else { return }
+                if force {
+                    let _ = strongSelf.context.engine.ayuUpdateSavedReaction(messageId: message.id, value: value, removeOnly: true).startStandalone()
+                } else if case .pinnedMessages = strongSelf.subject {
+                    return
+                } else if strongSelf.presentationInterfaceState.search?.domain == .tag(value), let sourceView {
+                    strongSelf.openMessageReactionContextMenu(message: EngineMessage(message), sourceView: sourceView, gesture: nil, value: value)
+                } else {
+                    strongSelf.ayuFilterSavedReaction(value)
+                }
+                return
+            }
             if !force && message.areReactionsTags(accountPeerId: strongSelf.context.account.peerId) {
                 if case .pinnedMessages = strongSelf.subject {
                     return
@@ -4926,7 +4944,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                             // Shared with the composer harness (`ChatComposerUserInserts.swift`): the
                             // rich editor inserts at its own selection keeping every block; the legacy
                             // node keeps `chatTextInputAddMentionAttribute`.
-                            chatComposerInsertMention(peer, richTextInputNode: strongSelf.chatDisplayNode.textInputPanelNode?.richTextInputNode, interfaceInteraction: strongSelf.interfaceInteraction)
+                            chatComposerInsertMention(peer, richTextInputNode: strongSelf.chatDisplayNode.textInputPanelNode?.richTextInputNode, interfaceInteraction: strongSelf.interfaceInteraction, addComma: strongSelf.context.ayuChatInputOptions.addCommaAfterMention)
                         }, delay: true)
                     })))
                 }
@@ -5670,11 +5688,9 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                 return
             }
             
-            let storyContent = SingleStoryContentContextImpl(context: self.context, storyId: storyId, readGlobally: true)
-            let _ = (storyContent.state
-            |> take(1)
-            |> deliverOnMainQueue).startStandalone(next: { [weak self] _ in
-                guard let self else {
+            let _ = (StoryContainerScreen.ayuSingleStoryContent(context: self.context, storyId: storyId, confirmFrom: self)
+            |> deliverOnMainQueue).startStandalone(next: { [weak self] storyContent in
+                guard let self, self.window != nil else {
                     return
                 }
                 
@@ -6049,6 +6065,61 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         controllerInteraction.enableFullTranslucency = context.sharedContext.energyUsageSettings.fullTranslucency
         
         self.controllerInteraction = controllerInteraction
+        controllerInteraction.additionalMessageTextSelectionActions = { [weak self] message, selection in
+            guard let self, case .standard(.default) = self.presentationInterfaceState.mode,
+                  let peerId = self.chatLocation.ayuFilterPeerId, peerId == message.id.peerId,
+                  peerId != self.context.account.peerId, !peerId.isVerificationCodes,
+                  message.id.namespace == Namespaces.Message.Cloud,
+                  message.flags.contains(.Incoming), message.media.isEmpty, message.groupingKey == nil,
+                  !self.presentationInterfaceState.copyProtectionEnabled, !self.presentationInterfaceState.myCopyProtectionEnabled,
+                  !message.isCopyProtected(), !message.isSelfExpiring, !message.isEphemeral, !message.hasMediaViewTimer,
+                  !message.attributes.contains(where: { $0 is RestrictedContentMessageAttribute || $0 is AyuDeletedMessageAttribute || $0 is ReplyMarkupMessageAttribute }) else {
+                return []
+            }
+            switch self.presentationInterfaceState.subject {
+            case nil, .message?:
+                break
+            default:
+                return []
+            }
+            let text = selection.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, text.rangeOfCharacter(from: .newlines) == nil,
+                  message.text.range(of: text, options: .literal) != nil else {
+                return []
+            }
+            return [("Создать фильтр", { [weak self] in
+                guard let self else {
+                    return
+                }
+                let presentScope = { [weak self] in
+                    guard let self else {
+                        return
+                    }
+                    let openEditor: (Int64?) -> Void = { [weak self] scope in
+                        guard let self else {
+                            return
+                        }
+                        self.push(ayuNewMessageFilterController(context: self.context, peerId: scope, text: text))
+                    }
+                    self.present(textAlertController(
+                        context: self.context,
+                        title: "Создать фильтр",
+                        text: "Где применять фильтр?",
+                        actions: [
+                            TextAlertAction(type: .defaultAction, title: "В этом чате", action: { openEditor(peerId.toInt64()) }),
+                            TextAlertAction(type: .genericAction, title: "Общий фильтр", action: { openEditor(nil) }),
+                            TextAlertAction(type: .genericAction, title: self.presentationData.strings.Common_Cancel, action: {})
+                        ],
+                        actionLayout: .vertical
+                    ), in: .window(.root))
+                }
+                if let currentContextController = self.currentContextController {
+                    currentContextController.dismiss(completion: presentScope)
+                } else {
+                    presentScope()
+                }
+            })]
+        }
         controllerInteraction.feedMentionTapped = { [weak self] messageId in
             self?.chatDisplayNode.historyNode.beginFeedVisitAction(.openLink(.inApp), messageId: messageId)
         }
@@ -6088,7 +6159,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                 
                 let items: Signal<[ContextMenuItem], NoError>
                 switch chatLocation {
-                case .peer:
+                case let .peer(peerId):
                     items = context.engine.data.get(
                         TelegramEngine.EngineData.Item.Peer.CanViewStats(id: peer.id)
                     )
@@ -6128,7 +6199,35 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                             f(.dismissWithoutContent)
                             self?.interfaceInteraction?.beginMessageSearch(.everything, "")
                         })))
-                                                
+
+                        let interfaceState = strongSelf.presentationInterfaceState
+                        let isChatHistory: Bool
+                        switch interfaceState.subject {
+                        case nil, .message?:
+                            isChatHistory = true
+                        default:
+                            isChatHistory = false
+                        }
+                        if isChatHistory, case .standard(.default) = interfaceState.mode,
+                           peerId == peer.id, peerId != context.account.peerId,
+                           [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(peerId.namespace),
+                           !interfaceState.isNotAccessible, !interfaceState.copyProtectionEnabled, !interfaceState.myCopyProtectionEnabled {
+                            items.append(.action(ContextMenuActionItem(text: "Архив удалённых", icon: { theme in
+                                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Archive"), color: theme.actionSheet.primaryTextColor)
+                            }, action: { [weak self] menu, _ in
+                                menu?.dismiss(completion: { [weak self] in
+                                    self?.openAyuDeletedMessageArchive(peerId: peerId)
+                                })
+                            })))
+                            items.append(.action(ContextMenuActionItem(text: "Фильтры этого чата", icon: { theme in
+                                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/List"), color: theme.actionSheet.primaryTextColor)
+                            }, action: { [weak self] menu, _ in
+                                menu?.dismiss(completion: { [weak self] in
+                                    self?.push(ayuMessageFiltersController(context: context, peerId: peerId.toInt64()))
+                                })
+                            })))
+                        }
+
                         return items
                     }
                 case let .replyThread(message):
@@ -6379,6 +6478,16 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                             self?.interfaceInteraction?.beginMessageSearch(.everything, "")
                         })))
                         
+                        if message.isForumPost, !message.isMonoforumPost, peerId == message.peerId,
+                           !strongSelf.presentationInterfaceState.copyProtectionEnabled, !strongSelf.presentationInterfaceState.myCopyProtectionEnabled {
+                            items.append(.action(ContextMenuActionItem(text: "Фильтры этого чата", icon: { theme in
+                                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/List"), color: theme.contextMenu.primaryColor)
+                            }, action: { [weak self] menu, _ in
+                                menu?.dismiss(completion: { [weak self] in
+                                    self?.push(ayuMessageFiltersController(context: context, peerId: peerId.toInt64()))
+                                })
+                            })))
+                        }
                         if threadId != 1 {
                             var canOpenClose = false
                             if channel.flags.contains(.isCreator) {
@@ -6467,12 +6576,32 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
             }
         })
         
-        self.accountPeerDisposable = (context.account.postbox.peerView(id: context.account.peerId)
-        |> deliverOnMainQueue).startStrict(next: { [weak self] peerView in
+        let savedSettings: Signal<AyuSettings?, NoError>
+        if chatLocation.peerId == context.account.peerId {
+            savedSettings = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+            |> map { Optional($0) }
+        } else {
+            savedSettings = .single(nil)
+        }
+        self.accountPeerDisposable = (combineLatest(context.account.postbox.peerView(id: context.account.peerId), savedSettings)
+        |> deliverOnMainQueue).startStrict(next: { [weak self] peerView, settings in
             if let strongSelf = self {
-                let isPremium = peerView.peers[peerView.peerId]?.isPremium ?? false
+                let isPremium = peerView.peers[peerView.peerId]?.isPremium
+                let previous = strongSelf.ayuSavedReactions
+                let local = settings?.ayuSavedReactions(for: peerView.peerId, isPremium: isPremium)
+                strongSelf.ayuSavedReactions = local
+                let changedMode = (previous == nil) != (local == nil)
+                if !changedMode, previous != local, case .tag? = strongSelf.presentationInterfaceState.search?.domain {
+                    strongSelf.searchState = nil
+                }
                 strongSelf.updateChatPresentationInterfaceState(animated: false, interactive: false, { state in
-                    return state.updatedIsPremium(isPremium)
+                    var state = state.updatedIsPremium(isPremium ?? false)
+                    if changedMode {
+                        if state.historyFilter != nil || state.search?.domain.isAyuReactionSearch == true {
+                            state = state.updatedHistoryFilter(nil).updatedSearch(nil).updatedDisplayHistoryFilterAsList(false)
+                        }
+                    }
+                    return state
                 })
             }
         })
@@ -7022,6 +7151,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         self.acquiredRecordingActivityDisposable?.dispose()
         self.presentationDataDisposable?.dispose()
         self.searchDisposable?.dispose()
+        self.ayuArchiveSearchDisposable.dispose()
         self.applicationInForegroundDisposable?.dispose()
         self.applicationInFocusDisposable?.dispose()
         self.canReadHistoryDisposable?.dispose()
@@ -7714,6 +7844,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                     // visible in the foreground, so a recording started behind a covering screen or while
                     // backgrounded is still reported once the chat comes into view.
                     if let strongSelf = self, strongSelf.isApplicationInForegroundValue, strongSelf.traceVisibility() {
+                        if strongSelf.context.ayuMediaOptions.dontNotifyScreenshotsInSecretChats { return true }
                         let _ = strongSelf.context.engine.messages.addSecretChatMessageScreenshot(peerId: peerId).startStandalone()
                         return true
                     } else {
@@ -8564,7 +8695,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
             searchString = search.query
             resultsMessageIndices = resultsState.messageIndices
         }
-        if searchString != self.controllerInteraction?.searchTextHighightState?.0 || resultsMessageIndices?.count != self.controllerInteraction?.searchTextHighightState?.1.count {
+        if searchString != self.controllerInteraction?.searchTextHighightState?.0 || resultsMessageIndices != self.controllerInteraction?.searchTextHighightState?.1 {
             var searchTextHighightState: (String, [MessageIndex])?
             if let searchString = searchString, let resultsMessageIndices = resultsMessageIndices {
                 searchTextHighightState = (searchString, resultsMessageIndices)
@@ -9674,7 +9805,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
             if let resultIndex {
                 self.chatDisplayNode.navigateButtons.directionButtonState = ChatHistoryNavigationButtons.DirectionState(
                     up: ChatHistoryNavigationButtons.ButtonState(isEnabled: resultIndex != 0),
-                    down: ChatHistoryNavigationButtons.ButtonState(isEnabled: resultIndex != Int(results.totalCount) - 1 || (self.shouldDisplayDownButton && !recordingMediaMessage))
+                    down: ChatHistoryNavigationButtons.ButtonState(isEnabled: resultIndex != results.messageIndices.count - 1 || (self.shouldDisplayDownButton && !recordingMediaMessage))
                 )
             } else {
                 self.chatDisplayNode.navigateButtons.directionButtonState = ChatHistoryNavigationButtons.DirectionState(
@@ -11550,6 +11681,29 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
 }
 
 extension ChatControllerImpl {
+    func openAyuDeletedMessageArchive(peerId: EnginePeer.Id, initialQuery: String = "", focusId: EngineMessage.Id? = nil) {
+        let state = self.presentationInterfaceState
+        switch state.subject {
+        case nil, .message?:
+            break
+        default:
+            return
+        }
+        guard state.chatLocation.ayuFilterPeerId == peerId, case .standard(.default) = state.mode,
+              peerId != self.context.account.peerId,
+              [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(peerId.namespace),
+              !state.isNotAccessible, !state.copyProtectionEnabled, !state.myCopyProtectionEnabled else {
+            return
+        }
+        if let focusId {
+            guard focusId.peerId == peerId, state.search?.query == initialQuery,
+                  state.search?.resultsState?.archiveHits.contains(where: { $0.index.id == focusId }) == true else { return }
+        } else if state.chatLocation.threadId != nil {
+            return
+        }
+        self.push(ayuDeletedMessagesController(context: self.context, peerId: peerId, initialQuery: initialQuery, focusId: focusId))
+    }
+
     /// A tap found the wallet unavailable. `wallet_available` can be stale: the `updateConfig` that turns it on
     /// (the first incoming transfer) is not replayed to an app that was offline, and the periodic refresh is hourly.
     /// So the server is asked once before saying so; `available` runs if the wallet turned out to be available.

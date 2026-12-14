@@ -173,7 +173,11 @@ public func normalizeTranslationLanguage(_ code: String) -> String {
 }
 
 public func canTranslateChats(context: AccountContext) -> Bool {
-    let translationConfiguration = TranslationConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
+    return canTranslateChats(appConfiguration: context.currentAppConfiguration.with { $0 })
+}
+
+public func canTranslateChats(appConfiguration: AppConfiguration) -> Bool {
+    let translationConfiguration = TranslationConfiguration.with(appConfiguration: appConfiguration)
     var chatTranslationAvailable = true
     switch translationConfiguration.auto {
     case .system:
@@ -350,39 +354,24 @@ private struct TranslationViewImpl: View {
         self.taskContainer = taskContainer
     }
     
+    private func scheduleNext() {
+        guard let task = self.taskContainer.with({ $0.scheduleNext() }) else { return }
+        let source = Locale.Language(identifier: task.fromLang)
+        let target = Locale.Language(identifier: task.toLang)
+        if let configuration = self.configuration, configuration.source == source, configuration.target == target {
+            self.configuration?.invalidate()
+        } else {
+            self.configuration = .init(source: source, target: target)
+        }
+    }
+
     var body: some View {
         Text("ABC")
-        .onChange(of: self.externalCondition.shouldInvalidate) { _ in
-            let firstTaskLanguagePair = self.taskContainer.with { taskContainer -> (String, String)? in
-                if let firstTask = taskContainer.tasks.first {
-                    return (firstTask.fromLang, firstTask.toLang)
-                } else {
-                    return nil
-                }
-            }
-            
-            if let firstTaskLanguagePair {
-                if let configuration = self.configuration, configuration.source?.languageCode?.identifier == firstTaskLanguagePair.0, configuration.target?.languageCode?.identifier == firstTaskLanguagePair.1 {
-                    self.configuration?.invalidate()
-                } else {
-                    self.configuration = .init(
-                        source: Locale.Language(identifier: firstTaskLanguagePair.0),
-                        target: Locale.Language(identifier: firstTaskLanguagePair.1)
-                    )
-                }
-            }
-        }
+        .onAppear { self.scheduleNext() }
+        .onChange(of: self.externalCondition.shouldInvalidate) { self.scheduleNext() }
         .translationTask(self.configuration, action: { session in
-            var task: ExperimentalInternalTranslationServiceImpl.TranslationTask?
-            task = self.taskContainer.with { taskContainer -> ExperimentalInternalTranslationServiceImpl.TranslationTask? in
-                if !taskContainer.tasks.isEmpty {
-                    return taskContainer.tasks.removeFirst()
-                } else {
-                    return nil
-                }
-            }
-            
-            guard let task else {
+            guard let task = self.taskContainer.with({ $0.beginScheduled() }) else {
+                await MainActor.run { self.scheduleNext() }
                 return
             }
             
@@ -405,36 +394,18 @@ private struct TranslationViewImpl: View {
                 }
                 
                 task.completion(resultMap)
-            } catch let e {
-                print("Translation error: \(e)")
+            } catch {
                 task.completion(nil)
             }
-            
-            let firstTaskLanguagePair = self.taskContainer.with { taskContainer -> (String, String)? in
-                if let firstTask = taskContainer.tasks.first {
-                    return (firstTask.fromLang, firstTask.toLang)
-                } else {
-                    return nil
-                }
-            }
-            
-            if let firstTaskLanguagePair {
-                if let configuration = self.configuration, configuration.source?.languageCode?.identifier == firstTaskLanguagePair.0, configuration.target?.languageCode?.identifier == firstTaskLanguagePair.1 {
-                    self.configuration?.invalidate()
-                } else {
-                    self.configuration = .init(
-                        source: Locale.Language(identifier: firstTaskLanguagePair.0),
-                        target: Locale.Language(identifier: firstTaskLanguagePair.1)
-                    )
-                }
-            }
+            self.taskContainer.with { $0.finish() }
+            await MainActor.run { self.scheduleNext() }
         })
     }
 }
 
 @available(iOS 18.0, macCatalyst 26.0, *)
 public final class ExperimentalInternalTranslationServiceImpl: ExperimentalInternalTranslationService {
-    fileprivate final class TranslationTask {
+    final class TranslationTask {
         let id: Int
         let texts: [AnyHashable: String]
         let fromLang: String
@@ -450,10 +421,29 @@ public final class ExperimentalInternalTranslationServiceImpl: ExperimentalInter
         }
     }
     
-    fileprivate final class TranslationTaskContainer {
+    final class TranslationTaskContainer {
         var tasks: [TranslationTask] = []
-        
-        init() {
+        private var scheduledId: Int?
+        private var running = false
+
+        // The pin and the history can enqueue work simultaneously. Do not invalidate an active session.
+        func scheduleNext() -> TranslationTask? {
+            guard !self.running, self.scheduledId == nil, let next = self.tasks.first else { return nil }
+            self.scheduledId = next.id
+            return next
+        }
+
+        func beginScheduled() -> TranslationTask? {
+            guard let scheduledId = self.scheduledId else { return nil }
+            self.scheduledId = nil
+            // A cancellation can remove the head between configuring the languages and receiving the session.
+            guard self.tasks.first?.id == scheduledId else { return nil }
+            self.running = true
+            return self.tasks.removeFirst()
+        }
+
+        func finish() {
+            self.running = false
         }
     }
     

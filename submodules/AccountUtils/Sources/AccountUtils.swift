@@ -3,9 +3,20 @@ import SwiftSignalKit
 import TelegramCore
 import TelegramUIPreferences
 import AccountContext
+import SettingsModel
 
 public let maximumNumberOfAccounts = 3
 public let maximumPremiumNumberOfAccounts = 4
+
+public extension AccountContext {
+    func ayuAccountLimit(current: EnginePeer?, others: [(AccountContext, EnginePeer, Int32)]) -> (count: Int, limit: Int, reached: Bool) {
+        let primary = SettingsAccountKind(isPremium: current?.isPremium == true || self.ayuLocalPremium, isTest: self.account.testingEnvironment)
+        let additional = others.map { account, peer, _ in
+            SettingsAccountKind(isPremium: peer.isPremium || account.ayuLocalPremium, isTest: account.account.testingEnvironment)
+        }
+        return settingsAddAccountLimit(current: primary, others: additional)
+    }
+}
 
 public func activeAccountsAndPeers(context: AccountContext, includePrimary: Bool = false) -> Signal<((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)]), NoError> {
     let sharedContext = context.sharedContext

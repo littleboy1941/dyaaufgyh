@@ -25,13 +25,10 @@ public func chatListV2FolderOrder(items: [ChatListV2FolderId], isPremium: Bool?)
     return result
 }
 
-/// The folder selected after the folders changed: the server's first folder at the first update; the selected one while
-/// it exists; else the nearest folder before it that still exists, else All Chats. (`reloadFilters` searches from two
-/// before the removed folder, skipping the one just before it, and traps when the removed folder was first; v2 takes the
-/// nearest.)
+/// The order excludes locked folders. On first load, open the preferred tab only while it is available.
 public func chatListV2ResolvedFolderSelection(selected: ChatListV2FolderId?, previousOrder: [ChatListV2FolderId], order: [ChatListV2FolderId], first: ChatListV2FolderId) -> ChatListV2FolderId {
     guard let selected else {
-        return first
+        return order.contains(first) ? first : .all
     }
     if order.contains(selected) {
         return selected
@@ -80,9 +77,10 @@ public enum ChatListV2PagerDirections: Equatable {
 /// (`chatListV2PagerOpensStoryCamera` needs a rightward direction, which the first folder no longer has). On the last
 /// folder a free account may switch to, with locked ones after it, the swipe on stays the pager's: it shows the folders
 /// limit (that folder is not the order's last).
-public func chatListV2PagerDirections(folderCount: Int, storyPostingAvailable: Bool, hasActiveCall: Bool, isRoot: Bool, offset: ChatListV2ScrollOffset, storiesInset: CGFloat, isListMoving: Bool, firstFolderSelected: Bool, isEditing: Bool, lastFolderSelected: Bool = false, leavesOutwardSwipesToTabs: Bool = false) -> ChatListV2PagerDirections {
+public func chatListV2PagerDirections(folderCount: Int, storyPostingAvailable: Bool, hasActiveCall: Bool, isRoot: Bool, offset: ChatListV2ScrollOffset, storiesInset: CGFloat, isListMoving: Bool, firstFolderSelected: Bool, isEditing: Bool, lastFolderSelected: Bool = false, leavesOutwardSwipesToTabs: Bool = false, folderSwipesEnabled: Bool = true, storySwipesEnabled: Bool = true) -> ChatListV2PagerDirections {
+    let pages = folderSwipesEnabled && folderCount > 1
     if leavesOutwardSwipesToTabs {
-        if isEditing || !isRoot || folderCount <= 1 {
+        if isEditing || !isRoot || !pages {
             return .none
         }
         if case let .known(value) = offset, value < -storiesInset {
@@ -98,20 +96,23 @@ public func chatListV2PagerDirections(folderCount: Int, storyPostingAvailable: B
     if isEditing || !isRoot {
         return .none
     }
-    if !(folderCount > 1 || (storyPostingAvailable && !hasActiveCall)) {
+    if !pages && (!storySwipesEnabled || !storyPostingAvailable || hasActiveCall || (folderCount > 1 && !firstFolderSelected)) {
         return .none
     }
     if case let .known(value) = offset, value < -storiesInset {
         return .none
     }
     if isListMoving {
-        if folderCount <= 1 {
+        if !pages {
             return .none
         } else if firstFolderSelected {
             return .towardsNext
         }
     }
-    return folderCount > 1 ? .both : .rightFromLeftEdge
+    if pages && !storySwipesEnabled && firstFolderSelected {
+        return .towardsNext
+    }
+    return pages ? .both : .rightFromLeftEdge
 }
 
 /// What the pager leaves to the tab bar's swipe between tabs (`ViewController.tabBarSwipeAllowedDirections`) where the
@@ -168,7 +169,8 @@ public func chatListV2PagerFraction(translation: CGFloat, width: CGFloat, select
 
 /// The folder a release settles on (CLCN:746-801): a velocity above 10 pt/s decides in the direction of travel (and
 /// against it keeps the folder); otherwise past half the width switches.
-public func chatListV2PagerReleaseIndex(translation: CGFloat, velocity: CGFloat, width: CGFloat, selectedIndex: Int, maxIndex: Int) -> Int {
+public func chatListV2PagerReleaseIndex(translation: CGFloat, velocity: CGFloat, width: CGFloat, selectedIndex: Int, maxIndex: Int, folderSwipesEnabled: Bool = true) -> Int {
+    guard folderSwipesEnabled else { return selectedIndex }
     var towardsNext: Bool?
     if abs(velocity) > 10.0 {
         if translation < 0.0 {

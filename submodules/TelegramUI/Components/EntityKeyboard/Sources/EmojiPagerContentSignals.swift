@@ -11,6 +11,8 @@ import FlatBuffers
 import FlatSerialization
 
 public extension EmojiPagerContentComponent {    
+    static let ayuLocalRecentStickerGroupId = "ayuLocalRecentStickers"
+
     private static func hasPremium(context: AccountContext, chatPeerId: EnginePeer.Id?, premiumIfSavedMessages: Bool) -> Signal<Bool, NoError> {
         let hasPremium: Signal<Bool, NoError>
         if premiumIfSavedMessages, let chatPeerId = chatPeerId, chatPeerId == context.account.peerId {
@@ -64,12 +66,13 @@ public extension EmojiPagerContentComponent {
         hasSearch: Bool = true,
         hasRecent: Bool = true,
         forceHasPremium: Bool = false,
+        ayuAllowLocalPremium: Bool = false,
         premiumIfSavedMessages: Bool = true,
         hideBackground: Bool = false,
         maskEdge: EmojiPagerContentComponent.MaskEdgeMode = .none
     ) -> Signal<EmojiPagerContentComponent, NoError> {
         let premiumConfiguration = PremiumConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
-        let isPremiumDisabled = premiumConfiguration.isPremiumDisabled
+        let isPremiumDisabled = premiumConfiguration.isPremiumDisabled && !(context.ayuLocalPremium && (ayuAllowLocalPremium || subject == .messageTag))
         
         let strings = context.sharedContext.currentPresentationData.with({ $0 }).strings
         
@@ -199,9 +202,22 @@ public extension EmojiPagerContentComponent {
             searchCategories = .single(nil)
         }
         
+        // Use local packs for text and Saved Messages labels only.
+        let ayuEmojiPremium: Signal<Bool, NoError>
+        if ayuAllowLocalPremium || subject == .messageTag {
+            ayuEmojiPremium = combineLatest(
+                hasPremium(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: premiumIfSavedMessages),
+                context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+            )
+            |> map { hasPremium, settings in hasPremium || settings.localPremium }
+            |> distinctUntilChanged
+        } else {
+            ayuEmojiPremium = hasPremium(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: premiumIfSavedMessages)
+        }
+
         let emojiItems: Signal<EmojiPagerContentComponent, NoError> = combineLatest(
             context.account.postbox.itemCollectionsView(orderedItemListCollectionIds: orderedItemListCollectionIds, namespaces: [Namespaces.ItemCollection.CloudEmojiPacks], aroundIndex: nil, count: 10000000),
-            forceHasPremium ? .single(true) : hasPremium(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: premiumIfSavedMessages),
+            forceHasPremium ? .single(true) : ayuEmojiPremium,
             context.account.viewTracker.featuredEmojiPacks(),
             availableReactions,
             searchCategories,
@@ -1641,7 +1657,7 @@ public extension EmojiPagerContentComponent {
         maskEdge: EmojiPagerContentComponent.MaskEdgeMode = .none
     ) -> Signal<EmojiPagerContentComponent, NoError> {
         let premiumConfiguration = PremiumConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
-        let isPremiumDisabled = premiumConfiguration.isPremiumDisabled
+        let isPremiumDisabled = premiumConfiguration.isPremiumDisabled && !context.ayuLocalEmojiEnabled(in: chatPeerId)
         
         struct PeerSpecificPackData: Equatable {
             var info: StickerPackCollectionInfo.Accessor
@@ -1723,16 +1739,29 @@ public extension EmojiPagerContentComponent {
             }
         }
         
+        let showLocalRecentStickers: Signal<Bool, NoError>
+        if case .chatStickers = subject, stickerOrderedItemListCollectionIds.contains(Namespaces.OrderedItemList.AyuLocalRecentStickers) {
+            showLocalRecentStickers = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+            |> map { $0.keepLocalRecentStickers }
+            |> distinctUntilChanged
+        } else {
+            showLocalRecentStickers = .single(false)
+        }
+
         return combineLatest(
             context.account.postbox.itemCollectionsView(orderedItemListCollectionIds: stickerOrderedItemListCollectionIds, namespaces: stickerNamespaces, aroundIndex: nil, count: 10000000),
-            hasPremium(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: false),
+            combineLatest(
+                hasPremium(context: context, chatPeerId: chatPeerId, premiumIfSavedMessages: false),
+                context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+            ) |> map { premium, ayu in premium || (ayu.localPremium && chatPeerId?.namespace != Namespaces.Peer.SecretChat) },
             hasTrending ? context.account.viewTracker.featuredStickerPacks() : .single([]),
             context.engine.data.get(TelegramEngine.EngineData.Item.ItemCache.Item(collectionId: Namespaces.CachedItemCollection.featuredStickersConfiguration, id: ValueBoxKey(length: 0))),
             ApplicationSpecificNotice.dismissedTrendingStickerPacks(accountManager: context.sharedContext.accountManager),
             peerSpecificPack,
-            searchCategories
+            searchCategories,
+            showLocalRecentStickers
         )
-        |> map { view, hasPremium, featuredStickerPacks, featuredStickersConfiguration, dismissedTrendingStickerPacks, peerSpecificPack, searchCategories -> EmojiPagerContentComponent in
+        |> map { view, hasPremium, featuredStickerPacks, featuredStickersConfiguration, dismissedTrendingStickerPacks, peerSpecificPack, searchCategories, showLocalRecentStickers -> EmojiPagerContentComponent in
             let hasPremium = forceHasPremium || hasPremium
             struct ItemGroup {
                 var supergroupId: AnyHashable
@@ -1752,11 +1781,14 @@ public extension EmojiPagerContentComponent {
             
             var savedStickers: OrderedItemListView?
             var recentStickers: OrderedItemListView?
+            var localRecentStickers: OrderedItemListView?
             for orderedView in view.orderedItemListsViews {
                 if orderedView.collectionId == Namespaces.OrderedItemList.CloudRecentStickers {
                     recentStickers = orderedView
                 } else if orderedView.collectionId == Namespaces.OrderedItemList.CloudSavedStickers {
                     savedStickers = orderedView
+                } else if orderedView.collectionId == Namespaces.OrderedItemList.AyuLocalRecentStickers {
+                    localRecentStickers = orderedView
                 }
             }
             
@@ -1888,6 +1920,7 @@ public extension EmojiPagerContentComponent {
             }
             
             var addedCreateStickerButton = false
+            var recentStickerIds = Set<MediaId>()
             if let recentStickers = recentStickers {
                 let groupId = "recent"
                 for item in recentStickers.items {
@@ -1897,6 +1930,7 @@ public extension EmojiPagerContentComponent {
                     if isPremiumDisabled && item.media.isPremiumSticker {
                         continue
                     }
+                    recentStickerIds.insert(item.media.fileId)
                     
                     var tintMode: Item.TintMode = .none
                     if item.media.isCustomTemplateEmoji {
@@ -1935,6 +1969,29 @@ public extension EmojiPagerContentComponent {
                 }
             }
               
+            if showLocalRecentStickers, let localRecentStickers {
+                let items: [EmojiPagerContentComponent.Item] = localRecentStickers.items.compactMap { entry in
+                    guard let item = entry.contents.get(RecentMediaItem.self), !recentStickerIds.contains(item.media.fileId),
+                          let packReference = item.media._parse().ayuLocalRecentStickerPack else {
+                        return nil
+                    }
+                    let animationData = EntityKeyboardAnimationData(file: item.media, partialReference: .stickerPack(stickerPack: packReference))
+                    return EmojiPagerContentComponent.Item(
+                        animationData: animationData,
+                        content: .animation(animationData),
+                        itemFile: item.media,
+                        subgroupId: nil,
+                        icon: .none,
+                        tintMode: item.media.isCustomTemplateEmoji ? .primary : .none
+                    )
+                }
+                if !items.isEmpty {
+                    let groupId = EmojiPagerContentComponent.ayuLocalRecentStickerGroupId
+                    let title = strings.baseLanguageCode == "ru" ? "На этом устройстве" : "On This Device"
+                    itemGroups.append(ItemGroup(supergroupId: groupId, id: groupId, title: title, subtitle: nil, actionButtonTitle: nil, isPremiumLocked: false, isFeatured: false, displayPremiumBadges: false, hasEdit: false, headerItem: nil, items: items))
+                }
+            }
+
             var avatarPeer: EnginePeer?
             if let peerSpecificPack = peerSpecificPack {
                 avatarPeer = peerSpecificPack.peer
@@ -2134,7 +2191,7 @@ public extension EmojiPagerContentComponent {
             let allItemGroups = itemGroups.map { group -> EmojiPagerContentComponent.ItemGroup in
                 var hasClear = false
                 var isEmbedded = false
-                if group.id == AnyHashable("recent") {
+                if group.id == AnyHashable("recent") || group.id == AnyHashable(EmojiPagerContentComponent.ayuLocalRecentStickerGroupId) {
                     hasClear = true
                 } else if group.id == AnyHashable("featuredTop") {
                     hasClear = true

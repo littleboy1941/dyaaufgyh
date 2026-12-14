@@ -170,7 +170,7 @@ extension ChatListV2Screen {
                     
                     if let filterEntries = self.shared.folders?.tabEntries {
                         for filterEntry in filterEntries {
-                            if case let .filter(filterId, _, unread) = filterEntry, filterId == id {
+                            if case let .filter(filterId, _, unread, _) = filterEntry, filterId == id {
                                 if unread.value > 0 {
                                     items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.ChatList_ReadAll, textColor: .primary, icon: { theme in
                                         return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/ReadAll"), color: theme.contextMenu.primaryColor)

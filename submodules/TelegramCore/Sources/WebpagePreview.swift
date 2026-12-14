@@ -151,7 +151,7 @@ public func webpagePreviewWithProgress(account: Account, urls: [String], webpage
                 }
             }
             
-            return account.network.requestWithAdditionalInfo(Api.functions.messages.getWebPagePreview(flags: 0, message: urls.joined(separator: " "), entities: nil), info: .progress)
+            let standardPreview = account.network.requestWithAdditionalInfo(Api.functions.messages.getWebPagePreview(flags: 0, message: urls.joined(separator: " "), entities: nil), info: .progress)
             |> `catch` { _ -> Signal<NetworkRequestResult<Api.messages.WebPagePreview>, NoError> in
                 return .single(.result(.webPagePreview(.init(media: .messageMediaEmpty, chats: [], users: []))))
             }
@@ -207,6 +207,27 @@ public func webpagePreviewWithProgress(account: Account, urls: [String], webpage
                             return .single(.result(nil))
                         }
                     }
+                }
+            }
+
+            guard webpageId == nil, urls.count == 1, let sourceUrl = urls.first, let forPeerId,
+                  forPeerId.namespace == Namespaces.Peer.CloudUser || forPeerId.namespace == Namespaces.Peer.CloudGroup || forPeerId.namespace == Namespaces.Peer.CloudChannel,
+                  transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self)?.usePublicPostPreviewMirrors == true,
+                  let mirrorUrl = ayuLinkPreviewMirror(for: sourceUrl) else {
+                return standardPreview
+            }
+            return standardPreview
+            |> mapToSignal { result -> Signal<WebpagePreviewWithProgressResult, NoError> in
+                guard case .result(nil) = result else {
+                    return .single(result)
+                }
+                // The fallback has no chat context, so it only uses the standard request path.
+                return webpagePreviewWithProgress(account: account, urls: [mirrorUrl])
+                |> map { mirrorResult in
+                    if case let .result(result?) = mirrorResult {
+                        return .result(WebpagePreviewResult.Result(webpage: result.webpage, sourceUrl: sourceUrl))
+                    }
+                    return mirrorResult
                 }
             }
         }

@@ -277,6 +277,7 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol 
     public let sendScheduledMessagesNow: ([EngineMessage.Id]) -> Void
     public let editScheduledMessagesTime: ([EngineMessage.Id]) -> Void
     public let performTextSelectionAction: (EngineRawMessage?, Bool, NSAttributedString, [MessageTextEntity]?, TextSelectionAction) -> Void
+    public var additionalMessageTextSelectionActions: ((EngineRawMessage, NSAttributedString) -> [(title: String, action: () -> Void)])?
     public let displayImportedMessageTooltip: (ASDisplayNode) -> Void
     public let displaySwipeToReplyHint: () -> Void
     public let dismissReplyMarkupMessage: (EngineRawMessage) -> Void

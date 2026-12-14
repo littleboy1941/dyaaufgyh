@@ -33,6 +33,7 @@ public final class ChatPresentationData {
     public let chatBubbleCorners: PresentationChatBubbleCorners
     public let animatedEmojiScale: CGFloat
     public let isPreview: Bool
+    public let ayuChatAppearance: AyuChatAppearance
     
     public let messageFont: UIFont
     public let messageEmojiFont: UIFont
@@ -45,7 +46,7 @@ public final class ChatPresentationData {
     /// Built here: layouts read this object from several threads, so it is not lazy.
     public let messageTextFonts: ChatMessageTextFonts?
 
-    public init(theme: ChatPresentationThemeData, fontSize: PresentationFontSize, strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, nameDisplayOrder: PresentationPersonNameOrder, disableAnimations: Bool, largeEmoji: Bool, chatBubbleCorners: PresentationChatBubbleCorners, animatedEmojiScale: CGFloat = 1.0, isPreview: Bool = false) {
+    public init(theme: ChatPresentationThemeData, fontSize: PresentationFontSize, strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, nameDisplayOrder: PresentationPersonNameOrder, disableAnimations: Bool, largeEmoji: Bool, chatBubbleCorners: PresentationChatBubbleCorners, animatedEmojiScale: CGFloat = 1.0, isPreview: Bool = false, ayuChatAppearance: AyuChatAppearance = AyuChatAppearance()) {
         self.theme = theme
         self.fontSize = fontSize
         self.strings = strings
@@ -55,6 +56,7 @@ public final class ChatPresentationData {
         self.chatBubbleCorners = chatBubbleCorners
         self.largeEmoji = largeEmoji
         self.isPreview = isPreview
+        self.ayuChatAppearance = ayuChatAppearance
         
         let baseFontSize = fontSize.baseDisplaySize
         self.messageFont = Font.regular(baseFontSize)
@@ -111,7 +113,8 @@ public final class ChatPresentationData {
             largeEmoji: self.largeEmoji,
             chatBubbleCorners: self.chatBubbleCorners,
             animatedEmojiScale: self.animatedEmojiScale,
-            isPreview: self.isPreview
+            isPreview: self.isPreview,
+            ayuChatAppearance: self.ayuChatAppearance
         )
     }
 }

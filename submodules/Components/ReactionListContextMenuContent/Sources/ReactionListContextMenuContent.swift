@@ -389,7 +389,7 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
             private var longTapRecognizer: UILongPressGestureRecognizer?
             private var skipNextTapAction = false
             
-            let action: () -> Void
+            let action: (EngineMessageReactionListContext.Item) -> Void
             var longTapAction: (() -> Void)? {
                 didSet {
                     self.longTapRecognizer?.isEnabled = self.longTapAction != nil
@@ -398,7 +398,7 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
             
             private var item: EngineMessageReactionListContext.Item?
             
-            init(context: AccountContext, displayReadTimestamps: Bool, displayReactionIcon: Bool, availableReactions: AvailableReactions?, animationCache: AnimationCache, animationRenderer: MultiAnimationRenderer, action: @escaping () -> Void) {
+            init(context: AccountContext, displayReadTimestamps: Bool, displayReactionIcon: Bool, availableReactions: AvailableReactions?, animationCache: AnimationCache, animationRenderer: MultiAnimationRenderer, action: @escaping (EngineMessageReactionListContext.Item) -> Void) {
                 self.action = action
                 self.context = context
                 self.displayReadTimestamps = displayReadTimestamps
@@ -468,7 +468,9 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
                     self.skipNextTapAction = false
                     return
                 }
-                self.action()
+                if let item = self.item {
+                    self.action(item)
+                }
             }
             
             @objc private func longTapGesture(_ recognizer: UILongPressGestureRecognizer) {
@@ -777,6 +779,8 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
             let readStats: MessageReadStats?
             
             let mergedItems: [EngineMessageReactionListContext.Item]
+            var hiddenPeerIds: Set<EnginePeer.Id> = []
+            var pendingPeerIds: Set<EnginePeer.Id> = []
             
             init(listState: EngineMessageReactionListContext.State, readStats: MessageReadStats?) {
                 self.listState = listState
@@ -816,10 +820,24 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
             var canLoadMore: Bool {
                 return self.listState.canLoadMore
             }
+
+            func candidateIds(accountPeerId: EnginePeer.Id) -> Set<EnginePeer.Id> {
+                return Set(self.mergedItems.map(\.peer.id).filter {
+                    $0.namespace == Namespaces.Peer.CloudUser && $0 != accountPeerId
+                })
+            }
+
+            func isHidden(at index: Int) -> Bool {
+                return index < self.mergedItems.count && self.hiddenPeerIds.contains(self.mergedItems[index].peer.id)
+            }
             
             func item(at index: Int) -> EngineMessageReactionListContext.Item? {
-                if index < self.mergedItems.count {
-                    return self.mergedItems[index]
+                if self.mergedItems.indices.contains(index) {
+                    let item = self.mergedItems[index]
+                    if !self.hiddenPeerIds.contains(item.peer.id) && !self.pendingPeerIds.contains(item.peer.id) {
+                        return item
+                    }
+                    return nil
                 } else {
                     return nil
                 }
@@ -855,6 +873,7 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
         private var stateDisposable: Disposable?
         
         private var itemNodes: [Int: ItemNode] = [:]
+        private var hiddenItemNodes: [Int: ImmediateTextNode] = [:]
         
         private var placeholderItemImage: UIImage?
         private var placeholderLayers: [Int: SimpleLayer] = [:]
@@ -889,7 +908,15 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
             self.deleteReaction = deleteReaction
             
             self.listContext = context.engine.messages.messageReactionList(message: message, readStats: readStats, reaction: reaction)
-            self.state = ItemsState(listState: EngineMessageReactionListContext.State(message: message, readStats: readStats, reaction: reaction), readStats: readStats)
+            let peerId = message.id.peerId
+            let mayBeGroup = message.id.namespace == Namespaces.Message.Cloud && (
+                peerId.namespace == Namespaces.Peer.CloudGroup || peerId.namespace == Namespaces.Peer.CloudChannel
+            )
+            var initialState = ItemsState(listState: EngineMessageReactionListContext.State(message: message, readStats: readStats, reaction: reaction), readStats: readStats)
+            if mayBeGroup {
+                initialState.pendingPeerIds = initialState.candidateIds(accountPeerId: context.account.peerId)
+            }
+            self.state = initialState
             
             self.scrollNode = ASScrollNode()
             self.separatorNode = ASDisplayNode()
@@ -915,12 +942,54 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
 
             self.clipsToBounds = true
             
-            self.stateDisposable = (self.listContext.state
-            |> deliverOnMainQueue).start(next: { [weak self] state in
+            let itemStates: Signal<ItemsState, NoError>
+            if mayBeGroup {
+                let hideBlocked = context.engine.data.subscribe(
+                    TelegramEngine.EngineData.Item.Configuration.Ayu(),
+                    TelegramEngine.EngineData.Item.Peer.Peer(id: peerId)
+                )
+                |> map { settings, peer -> Bool in
+                    guard settings.hideMessagesFromBlockedUsers else {
+                        return false
+                    }
+                    switch peer {
+                    case .legacyGroup?: return true
+                    case let .channel(channel)?:
+                        if case .group = channel.info {
+                            return true
+                        }
+                        return false
+                    default: return false
+                    }
+                }
+                |> distinctUntilChanged
+                itemStates = combineLatest(self.listContext.state, hideBlocked)
+                |> mapToSignal { state, hideBlocked -> Signal<ItemsState, NoError> in
+                    let updatedState = ItemsState(listState: state, readStats: readStats)
+                    guard hideBlocked else {
+                        return .single(updatedState)
+                    }
+                    let candidateIds = updatedState.candidateIds(accountPeerId: context.account.peerId)
+                    if candidateIds.isEmpty {
+                        return .single(updatedState)
+                    }
+                    return context.engine.data.subscribe(EngineDataMap(candidateIds.map(TelegramEngine.EngineData.Item.Peer.IsBlocked.init(id:))))
+                    |> map { statuses in
+                        var result = updatedState
+                        result.hiddenPeerIds = Set(statuses.compactMap { id, status in
+                            return status.knownValue == true ? id : nil
+                        })
+                        return result
+                    }
+                }
+            } else {
+                itemStates = self.listContext.state |> map { ItemsState(listState: $0, readStats: readStats) }
+            }
+            self.stateDisposable = (itemStates
+            |> deliverOnMainQueue).start(next: { [weak self] updatedState in
                 guard let strongSelf = self else {
                     return
                 }
-                let updatedState = ItemsState(listState: state, readStats: strongSelf.state.readStats)
                 var animateIn = false
                 if strongSelf.state.item(at: 0) == nil && updatedState.item(at: 0) != nil {
                     animateIn = true
@@ -981,6 +1050,7 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
             let visibleBounds = self.scrollNode.bounds.insetBy(dx: 0.0, dy: -180.0)
             
             var validIds = Set<Int>()
+            var validHiddenIds = Set<Int>()
             var validPlaceholderIds = Set<Int>()
             
             let minVisibleIndex = max(0, Int(floor(visibleBounds.minY / itemHeight)))
@@ -997,10 +1067,11 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
                         if let current = self.itemNodes[index] {
                             itemNode = current
                         } else {
-                            let openPeer = self.openPeer
-                            let peer = item.peer
-                            itemNode = ItemNode(context: self.context, displayReadTimestamps: self.displayReadTimestamps, displayReactionIcon: self.displayReactionIcons, availableReactions: self.availableReactions, animationCache: self.animationCache, animationRenderer: self.animationRenderer, action: {
-                                openPeer(peer, item.reaction != nil)
+                            itemNode = ItemNode(context: self.context, displayReadTimestamps: self.displayReadTimestamps, displayReactionIcon: self.displayReactionIcons, availableReactions: self.availableReactions, animationCache: self.animationCache, animationRenderer: self.animationRenderer, action: { [weak self] item in
+                                guard let self, let current = self.state.item(at: index), current.peer.id == item.peer.id, current.reaction == item.reaction else {
+                                    return
+                                }
+                                self.openPeer(current.peer, current.reaction != nil)
                             })
                             self.itemNodes[index] = itemNode
                             self.scrollNode.addSubnode(itemNode)
@@ -1009,13 +1080,31 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
                         itemNode.update(size: itemFrame.size, presentationData: presentationData, item: item, isLast: self.state.item(at: index + 1) == nil, syncronousLoad: syncronousLoad)
                         if let deleteReaction = self.deleteReaction, let reaction = item.reaction, item.peer.id != self.context.account.peerId {
                             let peer = item.peer
-                            itemNode.longTapAction = {
-                                deleteReaction(peer, reaction)
+                            itemNode.longTapAction = { [weak self] in
+                                guard let current = self?.state.item(at: index), current.peer.id == peer.id, current.reaction == reaction else {
+                                    return
+                                }
+                                deleteReaction(current.peer, reaction)
                             }
                         } else {
                             itemNode.longTapAction = nil
                         }
                         itemNode.frame = itemFrame
+                    } else if self.state.isHidden(at: index) {
+                        validHiddenIds.insert(index)
+                        let node: ImmediateTextNode
+                        if let current = self.hiddenItemNodes[index] {
+                            node = current
+                        } else {
+                            node = ImmediateTextNode()
+                            node.isUserInteractionEnabled = false
+                            self.hiddenItemNodes[index] = node
+                            self.scrollNode.addSubnode(node)
+                        }
+                        let title = "Участник скрыт"
+                        node.attributedText = NSAttributedString(string: title, font: Font.regular(15.0 * heightFraction), textColor: presentationData.theme.contextMenu.secondaryColor)
+                        let labelSize = node.updateLayout(CGSize(width: max(0.0, itemFrame.width - 40.0), height: itemFrame.height))
+                        node.frame = CGRect(x: 20.0, y: itemFrame.minY + floor((itemFrame.height - labelSize.height) / 2.0), width: labelSize.width, height: labelSize.height)
                     } else if index < self.state.totalCount {
                         validPlaceholderIds.insert(index)
                         
@@ -1045,6 +1134,10 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
             }
             for id in removeIds {
                 self.itemNodes.removeValue(forKey: id)
+            }
+
+            for id in self.hiddenItemNodes.keys.filter({ !validHiddenIds.contains($0) }) {
+                self.hiddenItemNodes.removeValue(forKey: id)?.removeFromSupernode()
             }
             
             var removePlaceholderIds: [Int] = []
@@ -1127,6 +1220,7 @@ public final class ReactionListContextMenuContent: ContextControllerItemsContent
             if self.deleteReaction != nil {
                 displayDeleteReactionInfoFooter = self.state.mergedItems.contains(where: { item in
                     return item.reaction != nil && item.peer.id != self.context.account.peerId
+                        && !self.state.hiddenPeerIds.contains(item.peer.id) && !self.state.pendingPeerIds.contains(item.peer.id)
                 })
             } else {
                 displayDeleteReactionInfoFooter = false

@@ -47,6 +47,14 @@ final class ProfileActionEnvironment {
     var threadId: Int64? {
         return self.thread?.threadId
     }
+
+    var ayuDeletedMessageArchivePeerId: EnginePeer.Id? {
+        guard let controller = self.controller else {
+            return nil
+        }
+        return peerInfoDeletedMessageArchivePeerId(data: self.data, accountPeerId: self.context.account.peerId, chatLocation: controller.chatLocation, sharedMediaFromForumTopic: controller.sharedMediaFromForumTopic)
+    }
+
     /// The latest screen data and presentation data, set on every data update.
     var data: PeerInfoScreenData?
     var presentationData: PresentationData

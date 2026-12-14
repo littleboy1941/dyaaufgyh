@@ -1766,6 +1766,17 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 textSelectionNode.enableQuote = enableQuote
                 textSelectionNode.enableTranslate = enableOtherActions
                 textSelectionNode.enableShare = enableOtherActions && enableCopy
+                if enableOtherActions, enableCopy, !item.associatedData.hostHandlesGestures,
+                   !item.associatedData.isCopyProtectionEnabled, item.associatedData.translateToLanguage == nil,
+                   item.controllerInteraction.additionalMessageTextSelectionActions != nil {
+                    textSelectionNode.additionalActions = { [weak self] text in
+                        guard let item = self?.item, item.attributes.ayuFilterPlaceholder == nil,
+                              !item.associatedData.isCopyProtectionEnabled, item.associatedData.translateToLanguage == nil else {
+                            return []
+                        }
+                        return item.controllerInteraction.additionalMessageTextSelectionActions?(item.message, text) ?? []
+                    }
+                }
                 textSelectionNode.menuSkipCoordnateConversion = !enableOtherActions
                 self.textSelectionNode = textSelectionNode
                 self.containerNode.addSubnode(textSelectionNode)

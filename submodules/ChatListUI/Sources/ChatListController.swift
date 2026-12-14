@@ -973,7 +973,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                     
                     if let filterEntries = self.tabContainerData?.0 {
                         for filterEntry in filterEntries {
-                            if case let .filter(filterId, _, unread) = filterEntry, filterId == id {
+                            if case let .filter(filterId, _, unread, _) = filterEntry, filterId == id {
                                 if unread.value > 0 {
                                     items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.ChatList_ReadAll, textColor: .primary, icon: { theme in
                                         return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/ReadAll"), color: theme.contextMenu.primaryColor)
@@ -1997,21 +1997,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             }
             |> distinctUntilChanged
             
-            let preferHighQualityStories: Signal<Bool, NoError> = combineLatest(
-                context.sharedContext.automaticMediaDownloadSettings
-                |> map { settings in
-                    return settings.highQualityStories
-                }
-                |> distinctUntilChanged,
-                context.engine.data.subscribe(
-                    TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
-                )
+            let preferHighQualityStories = context.engine.ayuPreferHighQualityStories(
+                enabled: context.sharedContext.automaticMediaDownloadSettings |> map { $0.highQualityStories }
             )
-            |> map { setting, peer -> Bool in
-                let isPremium = peer?.isPremium ?? false
-                return setting && isPremium
-            }
-            |> distinctUntilChanged
             
             self.preloadStorySubscriptionsDisposable = (combineLatest(queue: .mainQueue(),
                 self.context.engine.messages.preloadStorySubscriptions(isHidden: self.location == .chatList(groupId: .archive), preferHighQuality: preferHighQualityStories),
@@ -2058,7 +2046,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             if self.previewing {
                 self.storiesReady.set(.single(true))
             } else {
-                self.storySubscriptionsDisposable = (self.context.engine.messages.storySubscriptions(isHidden: self.location == .chatList(groupId: .archive))
+                self.storySubscriptionsDisposable = (self.context.engine.ayuChatListStories(isHidden: self.location == .chatList(groupId: .archive))
                 |> deliverOnMainQueue).startStrict(next: { [weak self] rawStorySubscriptions in
                     guard let self else {
                         return
@@ -2118,7 +2106,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                 })
                 
                 if case .chatList(.root) = self.location {
-                    self.storyArchiveSubscriptionsDisposable = (self.context.engine.messages.storySubscriptions(isHidden: true)
+                    self.storyArchiveSubscriptionsDisposable = (self.context.engine.ayuChatListStories(isHidden: true)
                     |> deliverOnMainQueue).startStrict(next: { [weak self] rawStoryArchiveSubscriptions in
                         guard let self else {
                             return
@@ -2148,13 +2136,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                             )
                         }
                         
-                        self.chatListDisplayNode.mainContainerNode.currentItemNode.updateState { chatListState in
-                            var chatListState = chatListState
-                            
-                            chatListState.archiveStoryState = archiveStoryState
-                            
-                            return chatListState
-                        }
+                        self.chatListDisplayNode.mainContainerNode.updateArchiveStoryState(archiveStoryState)
                         
                         self.storiesReady.set(.single(true))
                         
@@ -3555,44 +3537,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             return false
         }
         self.skipTabContainerUpdate = true
-        let defaultFilterIds = defaultFilters.0.compactMap { entry -> Int32? in
-            switch entry {
-            case .all:
-                return 0
-            case let .filter(id, _, _):
-                return id
-            }
-        }
-        let _ = defaultFilterIds
-        
-        var reorderedFilterIdsValue: [Int32]?
-        if let navigationBarView = self.chatListDisplayNode.navigationBarView.view as? ChatListNavigationBar.View, let headerPanelsView = navigationBarView.headerPanels as? HeaderPanelContainerComponent.View, let tabsView = headerPanelsView.tabs as? HorizontalTabsComponent.View, let reorderedItemIds = tabsView.reorderedItemIds {
-            reorderedFilterIdsValue = reorderedItemIds.compactMap { item -> Int32? in
-                guard let value = item.base as? Int32 else {
-                    return nil
-                }
-                if value == Int32.min {
-                    return 0
-                }
-                return value
-            }
-        }
-        
-        if let reorderedFilterIdsValue, let tabContainerData = self.tabContainerData {
-            var entries: [ChatListFilterTabEntry] = []
-            for id in reorderedFilterIdsValue {
-                let mappedId: ChatListFilterTabEntryId
-                if id == 0 {
-                    mappedId = .all
-                } else {
-                    mappedId = .filter(id)
-                }
-                if let entry = tabContainerData.0.first(where: { $0.id == mappedId }) {
-                    entries.append(entry)
-                }
-            }
-            self.tabContainerData?.0 = entries
-        }
         
         let completion = { [weak self] in
             guard let strongSelf = self else {
@@ -3610,23 +3554,8 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                 strongSelf.updateLayout(layout: layout, transition: .animated(duration: 0.2, curve: .easeInOut))
             }
         }
-        if let reorderedFilterIds = reorderedFilterIdsValue {
-            let _ = (self.context.engine.peers.updateChatListFiltersInteractively { stateFilters in
-                var updatedFilters: [ChatListFilter] = []
-                for id in reorderedFilterIds {
-                    if let index = stateFilters.firstIndex(where: { $0.id == id }) {
-                        updatedFilters.append(stateFilters[index])
-                    }
-                }
-                updatedFilters.append(contentsOf: stateFilters.compactMap { filter -> ChatListFilter? in
-                    if !updatedFilters.contains(where: { $0.id == filter.id }) {
-                        return filter
-                    } else {
-                        return nil
-                    }
-                })
-                return updatedFilters
-            }
+        if let navigationBarView = self.chatListDisplayNode.navigationBarView.view as? ChatListNavigationBar.View, let headerPanelsView = navigationBarView.headerPanels as? HeaderPanelContainerComponent.View, let tabsView = headerPanelsView.tabs as? HorizontalTabsComponent.View, tabsView.reorderedItemIds != nil {
+            let _ = (updateChatListFolderTabOrder(context: self.context, tabs: tabsView, entries: defaultFilters.0, limit: defaultFilters.2)
             |> deliverOnMainQueue).startStandalone(completed: { [weak self] in
                 guard let strongSelf = self else {
                     return
@@ -3944,33 +3873,40 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
     private var initializedFilters = false
     private func reloadFilters(firstUpdate: (() -> Void)? = nil) {
         let filterItems = chatListFilterItems(context: self.context)
+        let folderAppearance = self.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+        |> map { ($0.ayuAllChatsPosition, $0.localFolderLabels, $0.hideFolderUnreadBadges, AyuFolderOptions($0)) }
+        |> distinctUntilChanged(isEqual: { $0 == $1 })
         var notifiedFirstUpdate = false
         self.filterDisposable.set((combineLatest(queue: .mainQueue(),
             filterItems,
             self.context.account.postbox.peerView(id: self.context.account.peerId),
-            self.context.engine.data.get(TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false))
+            self.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false)),
+            folderAppearance
         )
-        |> deliverOnMainQueue).startStrict(next: { [weak self] countAndFilterItems, peerView, limits in
+        |> deliverOnMainQueue).startStrict(next: { [weak self] countAndFilterItems, peerView, limits, folderAppearance in
             guard let strongSelf = self else {
                 return
             }
             
             let isPremium = peerView.peers[peerView.peerId]?.isPremium
             strongSelf.isPremium = isPremium ?? false
+            let (allChatsPosition, localLabels, hideFolderUnreadBadges, options) = folderAppearance
+            let filtersLimit = ayuChatListFolderLimit(isPremium: isPremium, position: allChatsPosition, maxFolders: limits.maxFoldersCount)
+            strongSelf.chatListDisplayNode.mainContainerNode.ayuFolderOptions = options
             
-            let (_, items) = countAndFilterItems
+            let items = ayuOrderedChatListFilterItems(countAndFilterItems.1, position: allChatsPosition, folderLimit: filtersLimit)
             var filterItems: [ChatListFilterTabEntry] = []
             
             for (filter, unreadCount, hasUnmutedUnread) in items {
                 switch filter {
                     case .allChats:
-                        if let isPremium = isPremium, !isPremium && filterItems.count > 0 {
-                            filterItems.insert(.all(unreadCount: 0), at: 0)
-                        } else {
-                            filterItems.append(.all(unreadCount: 0))
-                        }
-                    case let .filter(id, title, _, _):
-                        filterItems.append(.filter(id: id, text: title, unread: ChatListFilterTabEntryUnreadCount(value: unreadCount, hasUnmuted: hasUnmutedUnread)))
+                        filterItems.append(.all(unreadCount: 0))
+                    case let .filter(id, title, emoticon, _):
+                        let local = localLabels[id]
+                        let fullTitle = local?.replacing(title) ?? title
+                        let displayTitle = options.title(fullTitle, emoticon: emoticon)
+                        let unread = ChatListFilterTabEntryUnreadCount(value: unreadCount, hasUnmuted: hasUnmutedUnread, hidesBadge: hideFolderUnreadBadges || (options.hideMutedBadges && !hasUnmutedUnread))
+                        filterItems.append(.filter(id: id, text: fullTitle, unread: unread, appearance: .init(title: displayTitle, color: local?.color(for: title))))
                 }
             }
             
@@ -3980,7 +3916,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                 resolvedItems = []
             }
             
-            let firstItem = countAndFilterItems.1.first?.0 ?? .allChats
+            let firstItem = (allChatsPosition == nil ? countAndFilterItems.1 : items).first?.0 ?? .allChats
             let firstItemEntryId: ChatListFilterTabEntryId
             switch firstItem {
                 case .allChats:
@@ -3991,13 +3927,14 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             
             var selectedEntryId = !strongSelf.initializedFilters ? firstItemEntryId : strongSelf.chatListDisplayNode.mainContainerNode.currentItemFilter
             var resetCurrentEntry = false
-            if !resolvedItems.contains(where: { $0.id == selectedEntryId }) {
+            let selectable = resolvedItems.prefix(filtersLimit.map { Int($0) + 1 } ?? resolvedItems.count)
+            if !selectable.contains(where: { $0.id == selectedEntryId }) {
                 resetCurrentEntry = true
                 if let tabContainerData = strongSelf.tabContainerData {
                     var found = false
                     if let index = tabContainerData.0.firstIndex(where: { $0.id == selectedEntryId }) {
-                        for i in (0 ..< index - 1).reversed() {
-                            if resolvedItems.contains(where: { $0.id == tabContainerData.0[i].id }) {
+                        for i in (0 ..< index).reversed() {
+                            if selectable.contains(where: { $0.id == tabContainerData.0[i].id }) {
                                 selectedEntryId = tabContainerData.0[i].id
                                 found = true
                                 break
@@ -4011,29 +3948,19 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                     selectedEntryId = .all
                 }
             }
-            let filtersLimit = isPremium == false ? limits.maxFoldersCount : nil
             strongSelf.tabContainerData = (resolvedItems, false, filtersLimit)
             var availableFilters: [ChatListContainerNodeFilter] = []
-            var hasAllChats = false
             for item in items {
                 switch item.0 {
                     case .allChats:
-                        hasAllChats = true
-                        if let isPremium = isPremium, !isPremium && availableFilters.count > 0 {
-                            availableFilters.insert(.all, at: 0)
-                        } else {
-                            availableFilters.append(.all)
-                        }
+                        availableFilters.append(.all)
                     case .filter:
                         availableFilters.append(.filter(item.0))
                 }
             }
-            if !hasAllChats {
-                availableFilters.insert(.all, at: 0)
-            }
             strongSelf.chatListDisplayNode.mainContainerNode.updateAvailableFilters(availableFilters, limit: filtersLimit)
             
-            if isPremium == nil && items.isEmpty {
+            if isPremium == nil && countAndFilterItems.1.isEmpty {
                 strongSelf.mainReady.set(strongSelf.chatListDisplayNode.mainContainerNode.currentItemNode.ready)
             } else if !strongSelf.initializedFilters {
                 if selectedEntryId != strongSelf.chatListDisplayNode.mainContainerNode.currentItemFilter {
@@ -4293,12 +4220,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
     }
     
     public func openStories(peerId: EnginePeer.Id, completion: @escaping (StoryContainerScreen) -> Void = { _ in }) {
-        if let navigationBarView = self.chatListDisplayNode.navigationBarView.view as? ChatListNavigationBar.View {
-            if navigationBarView.storiesUnlocked {
-                self.shouldFixStorySubscriptionOrder = true
-            }
-        }
-        
         if peerId != self.context.account.peerId {
             if let navigationBarView = self.chatListDisplayNode.navigationBarView.view as? ChatListNavigationBar.View {
                 if navigationBarView.storiesUnlocked {
@@ -4331,6 +4252,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
                                 var transitionIn: StoryContainerScreen.TransitionIn?
                                 if let navigationBarView = self.chatListDisplayNode.navigationBarView.view as? ChatListNavigationBar.View {
                                     if navigationBarView.storiesUnlocked {
+                                        self.shouldFixStorySubscriptionOrder = true
                                         if let componentView = self.chatListHeaderView() {
                                             if let (transitionView, _) = componentView.storyPeerListView()?.transitionViewForItem(peerId: peerId) {
                                                 transitionIn = StoryContainerScreen.TransitionIn(
@@ -4405,6 +4327,20 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
             }
         }
         
+        let _ = StoryContainerScreen.ayuConfirmOpeningStory(context: self.context, peerId: peerId, parentController: self).startStandalone(next: { [weak self] confirmed in
+            if confirmed {
+                self?.openStoriesOutsideExpandedStrip(peerId: peerId)
+            }
+        })
+    }
+
+    private func openStoriesOutsideExpandedStrip(peerId: EnginePeer.Id) {
+        if let navigationBarView = self.chatListDisplayNode.navigationBarView.view as? ChatListNavigationBar.View {
+            if navigationBarView.storiesUnlocked {
+                self.shouldFixStorySubscriptionOrder = true
+            }
+        }
+
         let storyContent = StoryContentContextImpl(context: self.context, isHidden: self.location == .chatList(groupId: .archive), focusedPeerId: peerId, singlePeer: false, fixedOrder: self.fixedStorySubscriptionOrder)
         let _ = (storyContent.state
         |> take(1)
@@ -6674,8 +6610,8 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
     }
 }
 
-/// The Chats tab icon's long-press menu, shared by both chat list screens (`tabBarItemContextAction`): Edit Folders (Add
-/// Folder without folders), All Chats while a folder is open, and every folder with its unread count, locked past the
+/// The Chats tab icon's long-press menu, shared by both chat list screens (`tabBarItemContextAction`): Ghost mode,
+/// Edit Folders (Add Folder without folders), All Chats while a folder is open, and every folder with its unread count, locked past the
 /// free folder limit (its tap opens the Premium limit screen). The screen's state is read when the data arrives; a screen
 /// gone by then (`state` returns nil) shows no menu.
 public func presentChatListTabBarMenu(
@@ -6694,7 +6630,8 @@ public func presentChatListTabBarMenu(
         context.engine.data.get(
             TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
             TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false),
-            TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: true)
+            TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: true),
+            TelegramEngine.EngineData.Item.Configuration.Ayu()
         )
     )
     |> deliverOnMainQueue).startStandalone(next: { presetList, filterItemsAndTotalCount, result in
@@ -6702,7 +6639,7 @@ public func presentChatListTabBarMenu(
             return
         }
         
-        let (accountPeer, limits, _) = result
+        let (accountPeer, limits, _, ayuSettings) = result
         let isPremium = accountPeer?.isPremium ?? false
         
         let _ = context.engine.peers.markChatListFeaturedFiltersAsSeen().startStandalone()
@@ -6717,6 +6654,47 @@ public func presentChatListTabBarMenu(
         })
         
         var items: [ContextMenuItem] = []
+        items.append(.action(ContextMenuActionItem(text: ayuSettings.ghostMode ? "Выключить режим призрака" : "Включить режим призрака", icon: { theme in
+            return generateTintedImage(image: UIImage(bundleImageName: ayuSettings.ghostMode ? "Chat/Context Menu/Eye" : "Chat/Context Menu/EyeLocked"), color: theme.contextMenu.primaryColor)
+        }, action: { _, finish in
+            finish(.default)
+            guard state() != nil else {
+                return
+            }
+            let enabled = !ayuSettings.ghostMode
+            let _ = context.engine.ayuUpdateGhostSettings(accountManager: context.sharedContext.accountManager) { settings in
+                var settings = settings
+                settings.setGhostOption(\.ghostMode, to: enabled)
+                return settings
+            }.startStandalone()
+        })))
+        if ayuSettings.ghostMode {
+            let shortcuts: [(Bool, String, WritableKeyPath<AyuSettings, Bool>)] = [
+                (ayuSettings.ghostPinRead, "Прочтение", \.ghostDontReadMessages),
+                (ayuSettings.ghostPinTyping, "Набор текста", \.ghostDontSendTyping),
+                (ayuSettings.ghostPinOnline, "Статус в сети", \.ghostDontSendOnline),
+                (ayuSettings.ghostPinStories, "Просмотр историй", \.ghostDontReadStories)
+            ]
+            for (pinned, title, key) in shortcuts where pinned {
+                let hidden = ayuSettings[keyPath: key]
+                if ayuSettings.isGhostOptionLocked(key) {
+                    items.append(.action(ContextMenuActionItem(text: title + (hidden ? " · скрыто" : " · видно") + " · зафиксировано", textColor: .disabled, icon: { _ in nil }, action: nil as ((ContextMenuActionItem.Action) -> Void)?)))
+                    continue
+                }
+                items.append(.action(ContextMenuActionItem(text: title + (hidden ? " · скрыто" : " · видно"), icon: { theme in
+                    return generateTintedImage(image: UIImage(bundleImageName: hidden ? "Chat/Context Menu/EyeLocked" : "Chat/Context Menu/Eye"), color: theme.contextMenu.primaryColor)
+                }, action: { _, finish in
+                    finish(.default)
+                    guard state() != nil else { return }
+                    let _ = context.engine.ayuUpdateGhostSettings(accountManager: context.sharedContext.accountManager) { previous in
+                        var settings = previous
+                        settings.setGhostOption(key, to: !hidden)
+                        return settings
+                    }.startStandalone()
+                })))
+            }
+        }
+        items.append(.separator)
         items.append(.action(ContextMenuActionItem(text: hasFolders ? presentationData.strings.ChatList_EditFolders : presentationData.strings.ChatList_AddFolder, icon: { theme in
             return generateTintedImage(image: UIImage(bundleImageName: hasFolders ? "Chat/Context Menu/EditFolder" : "Chat/Context Menu/Add"), color: theme.contextMenu.primaryColor)
         }, action: { c, f in
@@ -6725,33 +6703,33 @@ public func presentChatListTabBarMenu(
             })
         })))
         
-        if isFolderOpen {
+        if hasFolders || isFolderOpen {
             items.append(.separator)
-            
-            items.append(.action(ContextMenuActionItem(text: presentationData.strings.ChatList_FolderAllChats, icon: { theme in
-                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Chats"), color: theme.contextMenu.primaryColor)
-            }, action: { c, f in
-                f(.dismissWithoutContent)
-                selectTab(.all)
-            })))
-        }
-        
-        if hasFolders {
-            if !isFolderOpen {
-                items.append(.separator)
-            }
-            
+            // Both list versions use this menu. Preserve Telegram's shortcut
+            // at the top unless the user chose a local All Chats position.
+            let folderLimit = ayuChatListFolderLimit(isPremium: isPremium, position: ayuSettings.ayuAllChatsPosition, maxFolders: limits.maxFoldersCount)
+            let menuFilters = ayuOrderedChatListFilterItems(presetList.map { ($0, 0, false) }, position: ayuSettings.ayuAllChatsPosition ?? 0, folderLimit: folderLimit)
             var filterCount = 0
-            for case let .filter(id, title, _, data) in presetList {
+            for (filter, _, _) in menuFilters {
+                guard case let .filter(id, originalTitle, _, data) = filter else {
+                    if isFolderOpen {
+                        items.append(.action(ContextMenuActionItem(text: presentationData.strings.ChatList_FolderAllChats, icon: { theme in
+                            return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Chats"), color: theme.contextMenu.primaryColor)
+                        }, action: { _, f in
+                            f(.dismissWithoutContent)
+                            guard state() != nil else { return }
+                            selectTab(.all)
+                        })))
+                    }
+                    continue
+                }
+                let title = ayuSettings.localFolderLabels[id]?.replacing(originalTitle) ?? originalTitle
                 let filterType = chatListFilterType(data)
                 var badge: ContextMenuActionBadge?
-                var isDisabled = false
-                if !isPremium && filterCount >= limits.maxFoldersCount {
-                    isDisabled = true
-                }
+                let isDisabled = folderLimit.map { filterCount >= Int($0) } ?? false
                 
                 for item in filterItems {
-                    if item.0.id == id && item.1 != 0 {
+                    if item.0.id == id && item.1 != 0 && !ayuSettings.hideFolderUnreadBadges && !(ayuSettings.hideMutedFolderBadges && !item.2) {
                         badge = ContextMenuActionBadge(value: "\(item.1)", color: item.2 ? .accent : .inactive)
                     }
                 }
@@ -7308,6 +7286,9 @@ private final class ChatListLocationContext {
         switch location {
         case .chatList:
             if !hideNetworkActivityStatus {
+                let ghostIndicator = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+                |> map { $0.ghostMode && $0.ghostShowIndicator }
+                |> distinctUntilChanged
                 self.titleDisposable = combineLatest(queue: .mainQueue(),
                     networkState,
                     hasProxy,
@@ -7316,8 +7297,9 @@ private final class ChatListLocationContext {
                     isReorderingTabs,
                     peerStatus,
                     parentController.updatedPresentationData.1,
-                    storyPostingAvailable
-                ).startStrict(next: { [weak self] networkState, proxy, passcode, stateAndFilterId, isReorderingTabs, peerStatus, presentationData, storyPostingAvailable in
+                    storyPostingAvailable,
+                    ghostIndicator
+                ).startStrict(next: { [weak self] networkState, proxy, passcode, stateAndFilterId, isReorderingTabs, peerStatus, presentationData, storyPostingAvailable, showsGhostIndicator in
                     guard let self else {
                         return
                     }
@@ -7330,7 +7312,8 @@ private final class ChatListLocationContext {
                         isReorderingTabs: isReorderingTabs,
                         peerStatus: peerStatus,
                         presentationData: presentationData,
-                        storyPostingAvailable: storyPostingAvailable
+                        storyPostingAvailable: storyPostingAvailable,
+                        showsGhostIndicator: showsGhostIndicator
                     )
                 })
             } else {
@@ -7600,9 +7583,10 @@ private final class ChatListLocationContext {
         isReorderingTabs: Bool,
         peerStatus: NetworkStatusTitle.Status?,
         presentationData: PresentationData,
-        storyPostingAvailable: Bool
+        storyPostingAvailable: Bool,
+        showsGhostIndicator: Bool
     ) {
-        let defaultTitle: String
+        var defaultTitle: String
         switch location {
         case let .chatList(groupId):
             if groupId == .root {
@@ -7614,6 +7598,9 @@ private final class ChatListLocationContext {
             defaultTitle = ""
         case .savedMessagesChats:
             defaultTitle = ""
+        }
+        if showsGhostIndicator && !defaultTitle.isEmpty {
+            defaultTitle += " 👻"
         }
         let previousEditingAndNetworkState = self.previousEditingAndNetworkStateValue.swap((stateAndFilterId.state.editing, networkState))
         

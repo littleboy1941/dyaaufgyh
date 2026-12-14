@@ -216,11 +216,11 @@ public final class EmojiSearchContent: ASDisplayNode, EntitySearchContainerNode 
                         }
                     
                         let hasPremium = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
-                        |> map { peer -> Bool in
+                        |> map { [hasPremiumForUse = self.hasPremiumForUse] peer -> Bool in
                             guard case let .user(user) = peer else {
                                 return false
                             }
-                            return user.isPremium
+                            return user.isPremium || hasPremiumForUse
                         }
                         |> distinctUntilChanged
                         

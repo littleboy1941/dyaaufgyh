@@ -65,7 +65,7 @@ extension ReplayContext {
         if location == .InOrder {
             for message in messages where message.attributes.contains(where: { $0 is EditedMessageAttribute }) {
                 if case let .Id(id) = message.id, let previousMessage = transaction.getMessage(id) {
-                    ayuRecordEdit(transaction: transaction, previousMessage: previousMessage, updatedMessage: message)
+                    ayuRecordEdit(transaction: transaction, previousMessage: previousMessage, updatedMessage: message, mediaBox: mediaBox)
                 }
                 transaction.recordMessageEdit(message)
             }
@@ -329,7 +329,8 @@ extension ReplayContext {
     
     func applyDeleteMessagesWithGlobalIds(_ ids: [Int32]) {
         // An id that names no stored message names no chat: the counters that could count it are forgotten.
-        let attributed = transaction.messageIdsForGlobalIds(ids).count
+        let attributed = transaction.messageIdsForGlobalIds(ids)
+        ayuRecordDeletedMessageText(transaction: transaction, ids: attributed, accountPeerId: accountPeerId, mediaBox: mediaBox)
         var resourceIds: [MediaResourceId] = []
         transaction.deleteMessagesWithGlobalIds(ids, forEachMedia: { media in
             addMessageMediaResourceIdsToRemove(media: media, resourceIds: &resourceIds)
@@ -338,12 +339,13 @@ extension ReplayContext {
             let _ = mediaBox.removeCachedResources(Array(Set(resourceIds)), force: true).start()
         }
         deletedMessageIds.append(contentsOf: ids.map { .global($0) })
-        if attributed < Set(ids).count {
+        if attributed.count < Set(ids).count {
             forgetMessageCountersOfUnattributedIds(transaction: transaction)
         }
     }
     
     func applyDeleteMessages(_ ids: [MessageId]) {
+        ayuRecordDeletedMessageText(transaction: transaction, ids: ids, accountPeerId: accountPeerId, mediaBox: mediaBox)
         _internal_deleteMessages(transaction: transaction, mediaBox: mediaBox, ids: ids, manualAddMessageThreadStatsDifference: { id, add, remove in
             self.addMessageThreadStatsDifference(threadKey: id, remove: remove, addedMessagePeer: nil, addedMessageId: nil, isOutgoing: false)
         })
@@ -377,7 +379,7 @@ extension ReplayContext {
             }
 
             let updatedMessage = mergedServerMessageUpdate(previous: previousMessage, updated: message)
-            ayuRecordEdit(transaction: transaction, previousMessage: previousMessage, updatedMessage: updatedMessage)
+            ayuRecordEdit(transaction: transaction, previousMessage: previousMessage, updatedMessage: updatedMessage, mediaBox: mediaBox)
             return .update(updatedMessage)
         })
         // A fetch in flight may be bringing the message with its old content, over the edited one or, with none stored

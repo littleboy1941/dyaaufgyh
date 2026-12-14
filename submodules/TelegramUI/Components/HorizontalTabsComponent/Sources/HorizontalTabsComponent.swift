@@ -226,11 +226,13 @@ public final class HorizontalTabsComponent: Component {
             public let text: String
             public let entities: [MessageTextEntity]
             public let enableAnimations: Bool
+            public let indicatorColor: UIColor?
             
-            public init(text: String, entities: [MessageTextEntity], enableAnimations: Bool) {
+            public init(text: String, entities: [MessageTextEntity], enableAnimations: Bool, indicatorColor: UIColor? = nil) {
                 self.text = text
                 self.entities = entities
                 self.enableAnimations = enableAnimations
+                self.indicatorColor = indicatorColor
             }
         }
         
@@ -410,6 +412,45 @@ public final class HorizontalTabsComponent: Component {
         }
     }
     
+    /// Keep the last explicit drop of each tab separate from later shifts
+    /// caused by its neighbours. Only the current editing session owns them.
+    public struct Reordering {
+        public private(set) var initialIds: [AnyHashable]?
+        public private(set) var ids: [AnyHashable]?
+        public private(set) var lastDropOrders: [AnyHashable: [AnyHashable]] = [:]
+        private var beforeDrag: [AnyHashable]?
+
+        public init() {}
+
+        public mutating func update(isEditing: Bool, tabs: @autoclosure () -> [AnyHashable]) {
+            if !isEditing {
+                self.initialIds = nil
+                self.ids = nil
+                self.beforeDrag = nil
+                self.lastDropOrders.removeAll()
+            } else if self.ids == nil {
+                self.ids = tabs()
+                self.initialIds = self.ids
+            }
+        }
+
+        public mutating func beginDrag() {
+            self.beforeDrag = self.ids
+        }
+
+        public mutating func updateDrag(_ ids: [AnyHashable]) {
+            guard self.beforeDrag != nil else { return }
+            self.ids = ids
+        }
+
+        public mutating func endDrag(_ item: AnyHashable) {
+            defer { self.beforeDrag = nil }
+            guard let before = self.beforeDrag, let ids = self.ids,
+                  let from = before.firstIndex(of: item), let to = ids.firstIndex(of: item), from != to else { return }
+            self.lastDropOrders[item] = ids
+        }
+    }
+
     public final class View: UIView, UIScrollViewDelegate, HeaderPanelContainerChildView {
         private let lensView: LiquidLensView
         private let scrollView: ScrollView
@@ -429,8 +470,8 @@ public final class HorizontalTabsComponent: Component {
         private var reorderingItem: AnyHashable?
         private var reorderingItemPosition: (initial: CGFloat, offset: CGFloat)?
         private var reorderingAutoScrollAnimator: ConstantDisplayLinkAnimator?
-        private var initialReorderedItemIds: [AnyHashable]?
-        public private(set) var reorderedItemIds: [AnyHashable]?
+        public private(set) var reordering = Reordering()
+        public var reorderedItemIds: [AnyHashable]? { self.reordering.ids }
         
         private var layoutData: LayoutData?
         private var accessibilityTabElements: [Tab.Id: TabAccessibilityElement] = [:]
@@ -530,7 +571,7 @@ public final class HorizontalTabsComponent: Component {
         }
         
         func beginReordering(at point: CGPoint) {
-            self.initialReorderedItemIds = self.reorderedItemIds
+            self.reordering.beginDrag()
             for (id, itemView) in self.itemViews {
                 guard let regularItemView = itemView.regularView.view, let selectedItemView = itemView.selectedView.view else {
                     continue
@@ -605,7 +646,7 @@ public final class HorizontalTabsComponent: Component {
                                     updatedReorderedItemIds.remove(at: currentItemIndex)
                                     updatedReorderedItemIds.insert(reorderingItem, at: targetIndex)
                                 }
-                                self.reorderedItemIds = updatedReorderedItemIds
+                                self.reordering.updateDrag(updatedReorderedItemIds)
                                 
                                 self.state?.updated(transition: .easeInOut(duration: 0.25))
                             }
@@ -633,10 +674,7 @@ public final class HorizontalTabsComponent: Component {
                 self.selectedScrollView.addSubview(selectedItemView)
             }
             
-            /*if strongSelf.currentParams?.canReorderAllChats == false, let firstItem = strongSelf.reorderedItemIds?.first, case .filter = firstItem {
-                strongSelf.reorderedItemIds = strongSelf.initialReorderedItemIds
-                strongSelf.presentPremiumTip?()
-            }*/
+            self.reordering.endDrag(reorderingItem)
             
             self.reorderingItem = nil
             self.reorderingItemPosition = nil
@@ -834,13 +872,7 @@ public final class HorizontalTabsComponent: Component {
             
             var shouldFocusOnSelectedTab = self.isDraggingTabs
             
-            if component.isEditing {
-                if self.reorderedItemIds == nil {
-                    self.reorderedItemIds = component.tabs.map(\.id)
-                }
-            } else {
-                self.reorderedItemIds = nil
-            }
+            self.reordering.update(isEditing: component.isEditing, tabs: component.tabs.map(\.id))
             
             if self.component?.selectedTab != component.selectedTab {
                 self.tabSwitchFraction = 0.0
@@ -1199,6 +1231,7 @@ private final class ItemComponent: Component {
         let containerView: ContextControllerSourceView
         
         var titleContent: ComponentView<Empty>?
+        private var titleIndicator: UIView?
         var customContent: ComponentView<Empty>?
         var badge: ComponentView<Empty>?
         var deleteIcon: (button: HighlightTrackingButton, icon: UIImageView)?
@@ -1327,9 +1360,28 @@ private final class ItemComponent: Component {
             let badgeSpacing: CGFloat = 5.0
             
             var size = CGSize(width: sideInset, height: availableSize.height)
+            var titleInset = sideInset
             
             var titleContentSize: CGSize?
             if case let .title(title) = component.tab.content {
+                if let color = title.indicatorColor {
+                    let indicator: UIView
+                    if let current = self.titleIndicator {
+                        indicator = current
+                    } else {
+                        indicator = UIView()
+                        indicator.isUserInteractionEnabled = false
+                        indicator.accessibilityElementsHidden = true
+                        indicator.layer.cornerRadius = 3.0
+                        self.extractedContainerView.contentView.addSubview(indicator)
+                        self.titleIndicator = indicator
+                    }
+                    indicator.backgroundColor = color
+                    let frame = CGRect(x: sideInset, y: floorToScreenPixels((size.height - 6.0) * 0.5), width: 6.0, height: 6.0)
+                    transition.setFrame(view: indicator, frame: frame)
+                    titleInset += 12.0
+                    size.width = titleInset
+                }
                 let titleContent: ComponentView<Empty>
                 if let current = self.titleContent {
                     titleContent = current
@@ -1370,6 +1422,10 @@ private final class ItemComponent: Component {
             } else if let titleContent = self.titleContent {
                 self.titleContent = nil
                 titleContent.view?.removeFromSuperview()
+            }
+            if titleInset == sideInset, let titleIndicator = self.titleIndicator {
+                self.titleIndicator = nil
+                titleIndicator.removeFromSuperview()
             }
             
             var customContentSize: CGSize?
@@ -1493,7 +1549,7 @@ private final class ItemComponent: Component {
             size.width += sideInset
             
             if let titleView = self.titleContent?.view, let titleContentSize {
-                let titleFrame = CGRect(origin: CGPoint(x: sideInset, y: floorToScreenPixels((size.height - titleContentSize.height) * 0.5)), size: titleContentSize)
+                let titleFrame = CGRect(origin: CGPoint(x: titleInset, y: floorToScreenPixels((size.height - titleContentSize.height) * 0.5)), size: titleContentSize)
                 if titleView.superview == nil {
                     titleView.layer.anchorPoint = CGPoint()
                     self.extractedContainerView.contentView.addSubview(titleView)

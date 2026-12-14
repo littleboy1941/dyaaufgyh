@@ -18,6 +18,7 @@ import MultilineTextComponent
 import GlassControls
 import PhotoResources
 import InstantPageUI
+import PresentationDataUtils
 
 final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestureRecognizerDelegate {
     let ready = Promise<Bool>()
@@ -68,6 +69,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     private let albumArtNode = TransformImageNode()
     
     private var saveMediaDisposable: MetaDisposable?
+    private let trackLyricsDisposable = MetaDisposable()
     
     private var validLayout: ContainerViewLayout?
     private var containerUsesCornerRadii = false
@@ -624,6 +626,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         self.replacementHistoryNodeReadyDisposable.dispose()
         self.dataDisposable?.dispose()
         self.saveMediaDisposable?.dispose()
+        self.trackLyricsDisposable.dispose()
     }
     
     override func didLoad() {
@@ -1600,6 +1603,18 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
             }
             
             var addedSeparator = false
+
+            if file.isMusic, !actions.isCopyProtected, !self.copyProtectionEnabled, overlayAudioCanShowLyrics(message) {
+                items.append(.separator)
+                addedSeparator = true
+                items.append(.action(ContextMenuActionItem(text: "Текст песни", icon: { theme in
+                    UIImage(systemName: "music.note.list")?.withTintColor(theme.contextMenu.primaryColor, renderingMode: .alwaysOriginal)
+                }, action: { [weak self] controller, _ in
+                    controller?.dismiss(completion: { [weak self] in
+                        self?.showTrackLyrics(messageId: message.id, file: file)
+                    })
+                })))
+            }
             
             if message.id.namespace == Namespaces.Message.Cloud {
                 if !addedSeparator {
@@ -1721,6 +1736,39 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
             let contextController = makeContextController(presentationData: presentationData, source: source, items: .single(ContextController.Items(content: .list(items))), recognizer: recognizer, gesture: gesture)
             self.getParentController()?.presentInGlobalOverlay(contextController)
         })
+    }
+
+    private func showTrackLyrics(messageId: EngineMessage.Id, file: TelegramMediaFile) {
+        guard !self.copyProtectionEnabled else {
+            return
+        }
+        let context = self.context
+        self.trackLyricsDisposable.set((context.engine.data.get(
+            TelegramEngine.EngineData.Item.Messages.Message(id: messageId),
+            TelegramEngine.EngineData.Item.Peer.CopyProtectionEnabled(id: messageId.peerId),
+            TelegramEngine.EngineData.Item.Peer.MyCopyProtectionEnabled(id: messageId.peerId)
+        )
+        |> mapToSignal { message, isCopyProtected, isMyCopyProtected -> Signal<OverlayAudioTrackLyrics, NoError> in
+            guard let message, !isCopyProtected, !isMyCopyProtected, overlayAudioCanShowLyrics(message._asMessage()),
+                  message._asMessage().effectiveMedia.contains(where: { ($0 as? TelegramMediaFile)?.fileId == file.fileId }) else {
+                return .complete()
+            }
+            return overlayAudioTrackLyrics(engine: context.engine, file: file)
+        }
+        |> deliverOnMainQueue).startStrict(next: { [weak self] result in
+            guard let self, !self.copyProtectionEnabled, let controller = self.getParentController(), controller.window != nil else {
+                return
+            }
+            switch result {
+            case let .text(lyrics):
+                controller.present(overlayAudioTrackLyricsController(context: context, lyrics: lyrics), in: .window(.root), with: ViewControllerPresentationArguments(presentationAnimation: .modalSheet))
+            case .notDownloaded, .unavailable:
+                let detail = result == .notDownloaded ? "Текст можно прочитать после загрузки аудиофайла." : "В этом аудиофайле нет доступного текста песни."
+                controller.present(textAlertController(context: context, title: "Текст песни", text: detail, actions: [
+                    TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Common_OK, action: {})
+                ]), in: .window(.root))
+            }
+        }))
     }
 }
 

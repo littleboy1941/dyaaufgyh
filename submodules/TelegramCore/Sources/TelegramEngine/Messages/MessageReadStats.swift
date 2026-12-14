@@ -2,10 +2,89 @@ import Postbox
 import SwiftSignalKit
 internal import TelegramApi
 
+// Per Postbox, bounded independently of the size of the user's history.
+// Store only dates Telegram actually supplied for outgoing private messages.
+struct AyuPrivateReadDates: Codable {
+    struct Record: Codable {
+        let peer: Int64
+        let message: Int32
+        let sent: Int32
+        let read: Int32
+    }
+
+    static var key: ItemCacheEntryId {
+        let key = ValueBoxKey(length: 1)
+        key.setInt8(0, value: 0)
+        return ItemCacheEntryId(collectionId: Namespaces.CachedItemCollection.ayuPrivateReadDates, key: key)
+    }
+
+    private(set) var records: [Record] = []
+
+    func date(_ id: MessageId, sent: Int32) -> Int32? {
+        guard id.namespace == Namespaces.Message.Cloud, id.peerId.namespace == Namespaces.Peer.CloudUser else { return nil }
+        return self.records.last(where: { $0.peer == id.peerId.toInt64() && $0.message == id.id && $0.sent == sent && $0.read >= sent })?.read
+    }
+
+    mutating func record(_ id: MessageId, sent: Int32, read: Int32) {
+        guard id.namespace == Namespaces.Message.Cloud, id.peerId.namespace == Namespaces.Peer.CloudUser,
+              id.id > 0, sent > 0, read >= sent else { return }
+        self.records.removeAll { $0.peer == id.peerId.toInt64() && $0.message == id.id }
+        self.records.append(Record(peer: id.peerId.toInt64(), message: id.id, sent: sent, read: read))
+        if self.records.count > 512 { self.records.removeFirst(self.records.count - 512) }
+    }
+}
+
+private func ayuEligiblePrivateDate(_ message: Message, accountId: PeerId) -> Bool {
+    return message.id.peerId != accountId && message.id.peerId.namespace == Namespaces.Peer.CloudUser
+        && message.id.namespace == Namespaces.Message.Cloud && message.id.id > 0
+        && !message.hasMediaViewTimer && !message.isEphemeral && !message.isSelfExpiring
+        && !message.containsSecretMedia && !message.isCopyProtected() && message.ayuDeletedDate == nil
+        && !message.attributes.contains(where: { $0 is RestrictedContentMessageAttribute })
+        && !message.media.contains(where: { $0 is TelegramMediaAction || $0 is TelegramMediaPaidContent })
+}
+
+public extension TelegramEngine {
+    func ayuPrivateMessageDates(id: EngineMessage.Id) -> Signal<(read: Int32?, incoming: Int32?), NoError> {
+        let accountId = self.account.peerId
+        guard id.peerId.namespace == Namespaces.Peer.CloudUser, id.namespace == Namespaces.Message.Cloud,
+              id.peerId != accountId else { return .single((nil, nil)) }
+        return self.account.postbox.transaction { transaction -> (read: Int32?, incoming: Int32?) in
+            guard let settings = transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self),
+                  settings.savePrivateReadDates || settings.showLastIncomingDate,
+                  let message = transaction.getMessage(id), ayuEligiblePrivateDate(message, accountId: accountId) else { return (nil, nil) }
+            if !message.flags.contains(.Incoming) {
+                guard settings.savePrivateReadDates, message.author?.id == accountId else { return (nil, nil) }
+                let cache = transaction.retrieveItemCacheEntry(id: AyuPrivateReadDates.key)?.get(AyuPrivateReadDates.self)
+                return (cache?.date(id, sent: message.timestamp), nil)
+            }
+            guard settings.showLastIncomingDate, let user = transaction.getPeer(id.peerId) as? TelegramUser,
+                  user.botInfo == nil, !user.flags.contains(.isSupport) else { return (nil, nil) }
+            var incoming: Int32?
+            transaction.scanTopMessages(peerId: id.peerId, namespace: Namespaces.Message.Cloud, limit: 50) { candidate in
+                guard incoming == nil else { return false }
+                if candidate.flags.contains(.Incoming), candidate.author?.id == id.peerId,
+                   ayuEligiblePrivateDate(candidate, accountId: accountId) {
+                    incoming = candidate.timestamp
+                    return false
+                }
+                return true
+            }
+            return (nil, incoming)
+        }
+    }
+}
+
 public final class MessageReadStats {
     public let reactionCount: Int
     public let peers: [EnginePeer]
     public let readTimestamps: [EnginePeer.Id: Int32]
+    public private(set) var ayuFromCache = false
+
+    public static func ayuCached(peer: EnginePeer, timestamp: Int32) -> MessageReadStats {
+        let stats = MessageReadStats(reactionCount: 0, peers: [peer], readTimestamps: [peer.id: timestamp])
+        stats.ayuFromCache = true
+        return stats
+    }
 
     public init(reactionCount: Int, peers: [EnginePeer], readTimestamps: [EnginePeer.Id: Int32]) {
         self.reactionCount = reactionCount
@@ -32,14 +111,36 @@ func _internal_messageReadStats(account: Account, id: MessageId) -> Signal<Messa
             |> `catch` { _ -> Signal<Api.OutboxReadDate?, NoError> in
                 return .single(nil)
             }
-            |> map { result -> MessageReadStats? in
-                guard let result else {
-                    return MessageReadStats(reactionCount: 0, peers: [], readTimestamps: [:])
+            |> mapToSignal { result -> Signal<MessageReadStats?, NoError> in
+                let date: Int32?
+                if case let .outboxReadDate(data)? = result {
+                    date = data.date
+                } else {
+                    date = nil
                 }
-                switch result {
-                case let .outboxReadDate(outboxReadDateData):
-                    let date = outboxReadDateData.date
-                    return MessageReadStats(reactionCount: 0, peers: [EnginePeer(peer)], readTimestamps: [peer.id: date])
+                return account.postbox.transaction { transaction -> MessageReadStats? in
+                    let live = date.map { MessageReadStats(reactionCount: 0, peers: [EnginePeer(peer)], readTimestamps: [peer.id: $0]) }
+                        ?? MessageReadStats(reactionCount: 0, peers: [], readTimestamps: [:])
+                    guard transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self)?.savePrivateReadDates == true,
+                          let message = transaction.getMessage(id), !message.flags.contains(.Incoming), message.author?.id == account.peerId,
+                          ayuEligiblePrivateDate(message, accountId: account.peerId) else { return live }
+                    var cache = AyuPrivateReadDates()
+                    if let entry = transaction.retrieveItemCacheEntry(id: AyuPrivateReadDates.key) {
+                        guard let stored = entry.get(AyuPrivateReadDates.self) else { return live }
+                        cache = stored
+                    }
+                    let previous = cache.date(id, sent: message.timestamp)
+                    if let date {
+                        if previous != date, date >= message.timestamp {
+                            cache.record(id, sent: message.timestamp, read: date)
+                            if let entry = CodableEntry(cache) {
+                                transaction.putItemCacheEntry(id: AyuPrivateReadDates.key, entry: entry)
+                            }
+                        }
+                    } else if let previous {
+                        return .ayuCached(peer: EnginePeer(peer), timestamp: previous)
+                    }
+                    return live
                 }
             }
         } else {

@@ -47,19 +47,9 @@ extension ChatListV2Screen {
             }
         }
         |> distinctUntilChanged
-        let preferHighQualityStories: Signal<Bool, NoError> = combineLatest(
-            context.sharedContext.automaticMediaDownloadSettings
-            |> map { settings in
-                return settings.highQualityStories
-            }
-            |> distinctUntilChanged,
-            context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
+        let preferHighQualityStories = context.engine.ayuPreferHighQualityStories(
+            enabled: context.sharedContext.automaticMediaDownloadSettings |> map { $0.highQualityStories }
         )
-        |> map { setting, peer -> Bool in
-            let isPremium = peer?.isPremium ?? false
-            return setting && isPremium
-        }
-        |> distinctUntilChanged
         self.preloadStorySubscriptionsDisposable = (combineLatest(queue: .mainQueue(),
             context.engine.messages.preloadStorySubscriptions(isHidden: isArchive, preferHighQuality: preferHighQualityStories),
             context.sharedContext.automaticMediaDownloadSettings,
@@ -98,7 +88,7 @@ extension ChatListV2Screen {
             }
         })
 
-        self.storySubscriptionsDisposable = (context.engine.messages.storySubscriptions(isHidden: isArchive)
+        self.storySubscriptionsDisposable = (context.engine.ayuChatListStories(isHidden: isArchive)
         |> deliverOnMainQueue).startStrict(next: { [weak self] storySubscriptions in
             guard let self else {
                 return
@@ -126,7 +116,7 @@ extension ChatListV2Screen {
         })
 
         if case .chatList(.root) = self.location {
-            self.storyArchiveSubscriptionsDisposable = (context.engine.messages.storySubscriptions(isHidden: true)
+            self.storyArchiveSubscriptionsDisposable = (context.engine.ayuChatListStories(isHidden: true)
             |> deliverOnMainQueue).startStrict(next: { [weak self] rawStoryArchiveSubscriptions in
                 guard let self else {
                     return
@@ -921,11 +911,6 @@ extension ChatListV2Screen {
     }
 
     public func openStories(peerId: EnginePeer.Id, completion: @escaping (StoryContainerScreen) -> Void = { _ in }) {
-        // Opened from the expanded strip, the strip keeps its order while the stories are viewed (CLC:4264-4268).
-        if self.componentView?.headerHost?.headerView?.storiesUnlocked == true {
-            self.shared.shouldFixStoryOrder = true
-        }
-
         if peerId != self.context.account.peerId {
             if let navigationBarView = self.componentView?.headerHost?.headerView {
                 if navigationBarView.storiesUnlocked {
@@ -958,6 +943,8 @@ extension ChatListV2Screen {
                                 var transitionIn: StoryContainerScreen.TransitionIn?
                                 if let navigationBarView = self.componentView?.headerHost?.headerView {
                                     if navigationBarView.storiesUnlocked {
+                                        // The strip keeps its order during playback (CLC:4264-4268).
+                                        self.shared.shouldFixStoryOrder = true
                                         if let componentView = self.chatListHeaderView() {
                                             if let (transitionView, _) = componentView.storyPeerListView()?.transitionViewForItem(peerId: peerId) {
                                                 transitionIn = StoryContainerScreen.TransitionIn(
@@ -1030,6 +1017,18 @@ extension ChatListV2Screen {
                     }
                 }
             }
+        }
+
+        let _ = StoryContainerScreen.ayuConfirmOpeningStory(context: self.context, peerId: peerId, parentController: self).startStandalone(next: { [weak self] confirmed in
+            if confirmed {
+                self?.openStoriesOutsideExpandedStrip(peerId: peerId)
+            }
+        })
+    }
+
+    private func openStoriesOutsideExpandedStrip(peerId: EnginePeer.Id) {
+        if self.componentView?.headerHost?.headerView?.storiesUnlocked == true {
+            self.shared.shouldFixStoryOrder = true
         }
 
         let storyContent = StoryContentContextImpl(context: self.context, isHidden: self.location == .chatList(groupId: .archive), focusedPeerId: peerId, singlePeer: false, fixedOrder: self.shared.fixedStoryOrder)

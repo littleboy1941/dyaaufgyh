@@ -6,6 +6,15 @@ import SwiftSignalKit
 func _internal_markMessageContentAsConsumedInteractively(postbox: Postbox, messageId: MessageId) -> Signal<Void, NoError> {
     return postbox.transaction { transaction -> Void in
         if let message = transaction.getMessage(messageId), message.flags.contains(.Incoming) {
+            if message.media.contains(where: {
+                guard let file = $0 as? TelegramMediaFile else { return false }
+                return file.isVoice || file.isInstantVideo
+            }), EngineMessage(message).ayuCanFilterContent,
+               !message.attributes.contains(where: { $0 is AutoremoveTimeoutMessageAttribute || $0 is AutoclearTimeoutMessageAttribute }),
+               let settings = transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self),
+               settings.ghostSuppressesPlayback(in: messageId.peerId) {
+                return
+            }
             var updateMessage = false
             var updatedAttributes = message.attributes
             

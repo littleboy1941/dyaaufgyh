@@ -81,7 +81,7 @@ final class ChatPinnedMessageTitlePanelNode: ChatTitleAccessoryPanelNode {
     private var currentLayout: (CGFloat, CGFloat, CGFloat)?
     private var currentMessage: ChatPinnedMessage?
     private var previousMediaReference: AnyMediaReference?
-    private var currentTranslateToLanguage: (fromLang: String, toLang: String)?
+    private var currentTranslateToLanguage: (fromLang: String, toLang: String, onDeviceOnly: Bool)?
     private let translationDisposable = MetaDisposable()
     
     private var isReplyThread: Bool = false
@@ -584,21 +584,22 @@ final class ChatPinnedMessageTitlePanelNode: ChatTitleAccessoryPanelNode {
         self.clippingContainer.frame = CGRect(origin: CGPoint(), size: CGSize(width: width, height: panelHeight))
         self.contentContainer.frame = CGRect(origin: CGPoint(), size: CGSize(width: width, height: panelHeight))
         
-        var translateToLanguage: (fromLang: String, toLang: String)?
+        var translateToLanguage: (fromLang: String, toLang: String, onDeviceOnly: Bool)?
         if let translationState = interfaceState.translationState, translationState.isEnabled {
-            translateToLanguage = (normalizeTranslationLanguage(translationState.fromLang), normalizeTranslationLanguage(translationState.toLang))
+            translateToLanguage = (normalizeTranslationLanguage(translationState.fromLang), normalizeTranslationLanguage(translationState.toLang), translationState.onDeviceOnly)
         }
         
         var currentTranslateToLanguageUpdated = false
-        if self.currentTranslateToLanguage?.fromLang != translateToLanguage?.fromLang || self.currentTranslateToLanguage?.toLang != translateToLanguage?.toLang {
+        if self.currentTranslateToLanguage?.fromLang != translateToLanguage?.fromLang || self.currentTranslateToLanguage?.toLang != translateToLanguage?.toLang || self.currentTranslateToLanguage?.onDeviceOnly != translateToLanguage?.onDeviceOnly {
             self.currentTranslateToLanguage = translateToLanguage
             currentTranslateToLanguageUpdated = true
         }
         
-        if currentTranslateToLanguageUpdated || messageUpdated, let message = interfaceState.pinnedMessage?.message {
-            if let translation = message.attributes.first(where: { $0 is TranslationMessageAttribute }) as? TranslationMessageAttribute, translation.toLang == translateToLanguage?.toLang {
-            } else if let translateToLanguage {
-                self.translationDisposable.set(translateMessageIds(context: self.context, messageIds: [message.id], fromLang: translateToLanguage.fromLang, toLang: translateToLanguage.toLang).startStrict())
+        if currentTranslateToLanguageUpdated || messageUpdated {
+            self.translationDisposable.set(nil)
+            if let message = interfaceState.pinnedMessage?.message, let translateToLanguage,
+               !message.attributes.contains(where: { ($0 as? TranslationMessageAttribute)?.toLang == translateToLanguage.toLang }) {
+                self.translationDisposable.set(translateMessageIds(context: self.context, messageIds: [message.id], fromLang: translateToLanguage.fromLang, toLang: translateToLanguage.toLang, onDeviceOnly: translateToLanguage.onDeviceOnly).startStrict())
             }
         }
         

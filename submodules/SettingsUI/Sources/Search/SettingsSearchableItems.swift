@@ -375,8 +375,13 @@ private func profileSearchableItems(
                 icon: icon,
                 breadcrumbs: [strings.EditProfile_Title],
                 present: { context, _, present in
-                    let isTestingEnvironment = context.account.testingEnvironment
-                    context.sharedContext.beginNewAuth(testingEnvironment: isTestingEnvironment)
+                    let _ = (activeAccountsAndPeers(context: context)
+                    |> take(1)
+                    |> deliverOnMainQueue).startStandalone(next: { current, others in
+                        guard current?.0.account.id == context.account.id,
+                              !context.ayuAccountLimit(current: current?.1, others: others).reached else { return }
+                        context.sharedContext.beginNewAuth(testingEnvironment: context.account.testingEnvironment)
+                    })
                 }
             )
         )
@@ -3756,40 +3761,149 @@ private func proxySearchableItems(context: AccountContext, servers: [ProxyServer
     return items
 }
 
-private func ayuGoldagramSearchableItems() -> [SettingsSearchableItem] {
-    let items: [(id: String, title: String, alternate: [String], breadcrumbs: [String])] = [
-        ("goldagram", "Goldagram", ["Голдаграм", "AyuGram", "Аюграм", "Ауграм"], []),
-        ("goldagram/tv-static", "ТВ-шум (фронтальная камера)", ["эффекты кружков", "кружки", "кружок", "tv static"], ["Goldagram"]),
-        ("goldagram/blob-tracking", "Блоб-трекинг (основная камера)", ["эффекты кружков", "кружки", "кружок", "задняя камера", "blob tracking"], ["Goldagram"]),
-        ("goldagram/edit-history", "Сохранять историю правок", ["история правок", "история изменений", "edit history"], ["Goldagram"]),
-        ("goldagram/message-seconds", "Показывать секунды", ["секунды у времени сообщений", "время сообщений", "message seconds"], ["Goldagram"]),
-        ("goldagram/similar-channels", "Скрыть похожие каналы", ["похожие каналы", "рекомендации каналов", "similar channels"], ["Goldagram"]),
-        ("goldagram/chat-ads", "Скрывать рекламу в чатах", ["реклама", "спонсорские сообщения", "chat ads"], ["Goldagram"])
-    ]
-    let goldagramItems = items.map { item in
-        return SettingsSearchableItem(
-            id: item.id,
-            title: item.title,
-            alternate: item.alternate,
-            icon: .appearance,
-            breadcrumbs: item.breadcrumbs,
-            present: { context, _, present in
-                present(.push, ayuGoldagramSettingsController(context: context))
-            }
-        )
+private extension AyuGoldagramSetting {
+    var searchMetadata: (id: String, alternate: [String]) {
+        switch self {
+        case .tvStatic: return ("goldagram/tv-static", ["эффекты кружков", "кружки", "кружок", "tv static"])
+        case .blobTrack: return ("goldagram/blob-tracking", ["эффекты кружков", "кружки", "кружок", "задняя камера", "blob tracking"])
+        case .saveEditHistory: return ("goldagram/edit-history", ["история правок", "история изменений", "edit history"])
+        case .showMessageSeconds: return ("goldagram/message-seconds", ["секунды у времени сообщений", "время сообщений", "message seconds"])
+        case .deletedMark: return ("goldagram/deleted-mark", ["метка удаления", "значок", "deleted mark"])
+        case .savePrivateReadDates: return ("goldagram/save-read-dates", ["время прочтения", "дата прочтения", "read date"])
+        case .showLastIncomingDate: return ("goldagram/last-incoming-date", ["последнее сообщение", "активность в чате", "last incoming"])
+        case .addCommaAfterMention: return ("goldagram/mention-comma", ["обращение", "имя", "add comma after mention"])
+        case .hideKeyboardOnScroll: return ("goldagram/scroll-keyboard", ["свернуть клавиатуру", "hide keyboard on scroll"])
+        case .replaceEditedWithIcon: return ("goldagram/edited-icon", ["правки", "карандаш", "replace edited with icon"])
+        case .showForwardsCount: return ("goldagram/forwards-count", ["счётчик пересылок", "show forward count"])
+        case .showMessageDetails: return ("goldagram/message-details", ["сведения", "дата правки", "размер файла", "message details"])
+        case .hideShareButton: return ("goldagram/hide-share-button", ["переслать", "отправить", "hide share button"])
+        case .deletedMarkTint: return ("goldagram/deleted-tint", ["цвет удаления", "цвет метки", "deleted mark color"])
+        case .translucentDeletedMessages: return ("goldagram/deleted-translucent", ["прозрачность", "удалённые", "translucent deleted messages"])
+        case .hideSimilarChannels: return ("goldagram/similar-channels", ["похожие каналы", "рекомендации каналов", "similar channels"])
+        case .disableAds: return ("goldagram/chat-ads", ["реклама в чатах", "реклама в новостях", "спонсорские сообщения", "chat ads"])
+        case .ghostMode: return ("goldagram/ghost-mode", ["скрывать печатает", "индикатор набора", "статус онлайн", "офлайн после отправки", "просмотры историй", "прочитанные сообщения", "ghost mode", "typing indicator", "online status"])
+        case .ghostChatExceptions: return ("goldagram/ghost-exceptions", ["исключить чат из режима призрака", "ghost exceptions"])
+        case .ghostTypingExceptions: return ("goldagram/ghost-typing-exceptions", ["исключения печатает", "typing exceptions"])
+        case .ghostShowIndicator: return ("goldagram/ghost-indicator", ["индикатор призрака", "значок призрака", "ghost indicator"])
+        case .ghostReadOnInteract: return ("goldagram/ghost-read-on-interact", ["прочитать после ответа", "read on interact"])
+        case .ghostSilentAlways: return ("goldagram/silent-by-default", ["тихая отправка", "отправлять без звука в режиме призрака", "silent sending"])
+        case .ghostDontReadMedia: return ("goldagram/ghost-live-location", ["трансляция геопозиции", "live location"])
+        case .ghostWarnBeforeStory: return ("goldagram/confirm-story", ["предупреждение перед историей", "открыть историю", "confirm story"])
+        case .openDeletedTextArchive: return ("goldagram/deleted-text-archive", ["удалённые сообщения", "сохранять удалённый текст", "эскизы удалённых фото", "сохранять загруженные удалённые фото", "deleted messages"])
+        case .deletedTextArchiveExclusions: return ("goldagram/archive-exceptions", ["исключить чат из архива", "не сохранять удаления", "archive exceptions", "только выбранные чаты", "всегда сохранять", "никогда не сохранять", "боты в группах", "исключения правок"])
+        case .improveLinkPreviews: return ("goldagram/link-previews", ["превью ссылок", "twitter", "reddit", "link previews"])
+        case .hideMessagesFromBlockedUsers: return ("goldagram/hide-blocked", ["заблокированные пользователи", "скрывать сообщения заблокированных", "blocked senders"])
+        case .allChatsAtEnd: return ("goldagram/all-chats-position", ["порядок папок", "вкладки чатов", "folder order"])
+        case .localFolderLabels: return ("goldagram/local-folder-labels", ["название папки", "цвет папки", "переименовать вкладку", "folder labels"])
+        case .hideFolderUnreadBadges: return ("goldagram/folder-unread-badges", ["непрочитанные в папках", "счётчики вкладок", "folder unread badges"])
+        case .localProfileCoverColor: return ("goldagram/local-profile-color", ["цвет профиля", "цвет имени", "обложка профиля", "эмодзи-статус", "узор профиля", "узор ответов", "фон ответов", "profile color", "emoji status", "reply pattern"])
+        case .localSavedLabels: return ("goldagram/local-saved-labels", ["метки избранного", "метки сообщений", "saved labels"])
+        case .keepLocalRecentStickers: return ("goldagram/local-recent-stickers", ["недавние стикеры", "история стикеров", "recent stickers"])
+        case .hideGreetingStickers: return ("goldagram/greeting-stickers", ["стикер приветствия", "пустой чат", "greeting stickers"])
+        case .messageFilters: return ("goldagram/message-filters", ["фильтр сообщений", "фильтрация", "message filters"])
+        case .ghostDontSendTyping: return ("goldagram/ghost-typing", ["набор текста", "typing"])
+        case .ghostDontSendOnline: return ("goldagram/ghost-online", ["статус в сети", "online"])
+        case .clearEditHistory: return ("goldagram/clear-edit-history", ["очистка правок", "удалить историю изменений"])
+        case .saveDeletedTextArchive: return ("goldagram/save-deleted-text", ["запись архива", "удалённые сообщения"])
+        case .showDeletedInChat: return ("goldagram/show-deleted-in-chat", ["показать удалённые", "архив в переписке", "deleted messages in chat"])
+        case .mediaControlsEnabled: return ("goldagram/media-controls", ["настройки медиа"])
+        case .pluginCatalog: return ("goldagram/plugin-catalog", ["плагины", "каталог exteraGram", "plugin catalog", "extera-plugins.json"])
+        case .keepSelfDestructingMedia: return ("goldagram/view-once", ["одноразовые фото", "одноразовые видео"])
+        case .ignoreCopyRestrictions: return ("goldagram/local-copy", ["защита от копирования"])
+        case .allowScreenCapture: return ("goldagram/gallery-capture", ["скриншот галереи"])
+        case .dontNotifyScreenshots: return ("goldagram/capture-notifications", ["уведомления о скриншотах"])
+        case .dontNotifyScreenshotsInSecretChats: return ("goldagram/secret-capture-notifications", ["скриншоты в секретном чате"])
+        case .saveDeletedInPrivateChats: return ("goldagram/save-private", ["архив личных сообщений"])
+        case .saveDeletedInGroups: return ("goldagram/save-groups", ["архив групп"])
+        case .saveDeletedInChannels: return ("goldagram/save-channels", ["архив каналов"])
+        case .saveDeletedFromBots: return ("goldagram/save-bots", ["архив ботов"])
+        case .ghostDontReadStories: return ("goldagram/ghost-stories", ["скрыть просмотр историй"])
+        case .ghostDontReadMessages: return ("goldagram/ghost-read", ["прочтение", "прочитано", "галочки"])
+        case .ghostDontCountViews: return ("goldagram/ghost-views", ["просмотры каналов"])
+        case .ghostOfflineAfterSend: return ("goldagram/ghost-offline", ["оффлайн", "невидимка"])
+        case .saveDeletedPhotoPreviews: return ("goldagram/save-photo-previews", ["эскизы архива"])
+        case .ghostSilentInGhost: return ("goldagram/silent-in-ghost", ["тихая отправка"])
+        case .saveDeletedPhotos: return ("goldagram/save-photos", ["архив фотографий"])
+        case .disableNextChannelSwipe: return ("goldagram/channel-swipe", ["жесты", "переход между каналами"])
+        case .hideStoryHeader: return ("goldagram/hide-stories", ["лента историй", "скрыть сторис"])
+        case .showFolderIcons: return ("goldagram/folder-icons", ["значки папок"])
+        case .compactFolderTitles: return ("goldagram/compact-folders", ["названия вкладок"])
+        case .hideMutedFolderBadges: return ("goldagram/muted-folder-badges", ["счётчики без звука"])
+        case .disableFolderSwipes: return ("goldagram/folder-swipes", ["жесты папок"])
+        case .disableStorySwipe: return ("goldagram/story-swipe", ["жесты камеры"])
+        case .disableTabSwipes: return ("goldagram/tab-swipes", ["жесты вкладок"])
+        case .dynamicPlayerBackground: return ("goldagram/player-background", ["плеер", "обложка трека", "фон музыки"])
+        case .ghostHidePlayback: return ("goldagram/ghost-playback", ["голосовые", "кружки", "скрыть воспроизведение"])
+        case .ghostSchedule: return ("goldagram/ghost-schedule", ["задержка отправки", "расписание"])
+        case .ghostPinRead: return ("goldagram/pin-read", ["призрак", "быстрое прочтение"])
+        case .ghostPinTyping: return ("goldagram/pin-typing", ["призрак", "быстрый набор"])
+        case .ghostPinOnline: return ("goldagram/pin-online", ["призрак", "быстрый статус"])
+        case .ghostPinStories: return ("goldagram/pin-stories", ["призрак", "быстрый просмотр историй"])
+        case .ghostLockRead: return ("goldagram/lock-read", ["призрак", "блокировка прочтения", "отметки о прочтении"])
+        case .ghostLockStories: return ("goldagram/lock-stories", ["призрак", "блокировка просмотров историй"])
+        case .ghostLockOnline: return ("goldagram/lock-online", ["призрак", "блокировка статуса онлайн"])
+        case .ghostLockTyping: return ("goldagram/lock-typing", ["призрак", "блокировка печатает", "набор текста"])
+        case .ghostLockOffline: return ("goldagram/lock-offline", ["призрак", "блокировка офлайна", "после отправки"])
+        case .archiveSearchInChats: return ("goldagram/archive-search", ["искать удалённые", "поиск по архиву"])
+        case .saveDeletedMedia: return ("goldagram/archive-media", ["вложения архива", "сохранение медиа", "вложения правок"])
+        case .archiveMediaInPrivateChats: return ("goldagram/archive-media-private", ["архив вложений в личных чатах", "боты"])
+        case .archiveMediaInPrivateGroups: return ("goldagram/archive-media-private-groups", ["архив медиа в закрытых группах"])
+        case .archiveMediaInPublicGroups: return ("goldagram/archive-media-public-groups", ["архив медиа в открытых группах"])
+        case .archiveMediaInPrivateChannels: return ("goldagram/archive-media-private-channels", ["архив медиа в закрытых каналах"])
+        case .archiveMediaInPublicChannels: return ("goldagram/archive-media-public-channels", ["архив медиа в открытых каналах"])
+        case .archiveMediaLimitMB: return ("goldagram/archive-media-limit", ["размер архива", "объём вложений", "лимит на чат"])
+        case .archiveDownloadWiFiMB: return ("goldagram/archive-download-wifi", ["скачивание вложений", "лимит загрузки по Wi-Fi", "вайфай", "wifi"])
+        case .archiveDownloadCellularMB: return ("goldagram/archive-download-cellular", ["скачивание вложений", "лимит мобильного трафика", "сотовая сеть"])
+        case .saveDeletedFiles: return ("goldagram/save-files", ["архив файлов", "архив вложений"])
+        case .saveEditVideos: return ("goldagram/edit-videos", ["история правок видео"])
+        case .saveEditPhotos: return ("goldagram/edit-photos", ["история правок фото", "прежние фотографии"])
+        case .copyGhost: return ("goldagram/copy-ghost", ["копировать настройки призрака"])
+        case .sharedGhost: return ("goldagram/shared-ghost", ["общие настройки призрака", "аккаунты"])
+        case .localPremium: return ("goldagram/local-premium", ["локальный премиум", "иконки приложения", "звезда в профиле", "перевод чатов на устройстве", "качество историй", "HD stories", "кастомные эмодзи", "стикеры", "четвёртый аккаунт"])
+        }
     }
-    return goldagramItems + [
-        SettingsSearchableItem(
-            id: "goldagram/message-filters",
-            title: "Фильтры сообщений",
-            alternate: ["фильтр сообщений", "фильтрация", "message filters"],
+}
+
+private func ayuGoldagramSearchableItems() -> [SettingsSearchableItem] {
+    var items = [SettingsSearchableItem(
+        id: "goldagram",
+        title: "Goldagram",
+        alternate: ["Голдаграм", "AyuGram", "Аюграм", "Ауграм"],
+        icon: .appearance,
+        breadcrumbs: [],
+        present: { context, _, present in
+            present(.push, ayuGoldagramSettingsController(context: context))
+        }
+    )]
+    for setting in AyuGoldagramSetting.allCases {
+        let metadata = setting.searchMetadata
+        items.append(SettingsSearchableItem(
+            id: metadata.id,
+            title: setting.title,
+            alternate: metadata.alternate,
             icon: .appearance,
             breadcrumbs: ["Goldagram"],
             present: { context, _, present in
-                present(.push, ayuMessageFiltersController(context: context))
+                switch setting {
+                case .messageFilters:
+                    present(.push, ayuMessageFiltersController(context: context))
+                case .localProfileCoverColor:
+                    present(.push, ayuLocalProfileColorController(context: context))
+                case .localFolderLabels:
+                    present(.push, ayuLocalFolderLabelsController(context: context))
+                case .allChatsAtEnd:
+                    present(.push, ayuAllChatsPositionController(context: context))
+                case .localSavedLabels:
+                    present(.push, ayuLocalSavedLabelsController(context: context))
+                case .pluginCatalog:
+                    present(.push, ayuPluginCatalogController(context: context))
+                default:
+                    present(.push, ayuGoldagramSettingsController(context: context, focus: setting))
+                }
             }
-        )
-    ]
+        ))
+    }
+    return items
 }
 
 private func energySavingSearchableItems(context: AccountContext) -> [SettingsSearchableItem] {
@@ -4310,7 +4424,7 @@ func settingsSearchableItems(
     let canAddAccount = activeAccountsAndPeers(context: context)
     |> take(1)
     |> map { accountsAndPeers -> Bool in
-        return accountsAndPeers.1.count + 1 < maximumNumberOfAccounts
+        return !context.ayuAccountLimit(current: accountsAndPeers.0?.1, others: accountsAndPeers.1).reached
     }
     
     let notificationSettings = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.globalNotifications))

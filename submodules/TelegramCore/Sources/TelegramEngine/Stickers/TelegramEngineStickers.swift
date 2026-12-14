@@ -2,6 +2,29 @@ import SwiftSignalKit
 import Postbox
 internal import TelegramApi
 
+public extension TelegramMediaFile {
+    var ayuLocalRecentStickerPack: StickerPackReference? {
+        guard self.fileId.namespace == Namespaces.Media.CloudFile, self.isSticker, !self.isCustomEmoji, !self.isPremiumSticker else {
+            return nil
+        }
+
+        for attribute in self.attributes {
+            guard case let .Sticker(_, packReference, maskData) = attribute, let packReference, maskData == nil else {
+                continue
+            }
+            switch packReference {
+            case let .id(id, accessHash) where id != 0 && accessHash != 0:
+                return packReference
+            case let .name(name) where !name.isEmpty:
+                return packReference
+            default:
+                break
+            }
+        }
+        return nil
+    }
+}
+
 public extension TelegramEngine {
     final class Stickers {
         private let account: Account
@@ -261,6 +284,13 @@ public extension TelegramEngine {
             }
             |> ignoreValues
         }
+
+        public func clearAyuLocalRecentStickers() -> Signal<Never, NoError> {
+            return self.account.postbox.transaction { transaction -> Void in
+                transaction.replaceOrderedItemListItems(collectionId: Namespaces.OrderedItemList.AyuLocalRecentStickers, items: [])
+            }
+            |> ignoreValues
+        }
         
         public func clearRecentlyUsedEmoji() -> Signal<Never, NoError> {
             return self.account.postbox.transaction { transaction -> Void in
@@ -341,6 +371,12 @@ public extension TelegramEngine {
             let _ = self.account.postbox.transaction({ transaction -> Void in
                 _internal_removeRecentlyUsedSticker(transaction: transaction, fileReference: fileReference)
             }).start()
+        }
+
+        public func removeAyuLocalRecentSticker(fileId: MediaId) {
+            let _ = self.account.postbox.transaction { transaction -> Void in
+                transaction.removeOrderedItemListItem(collectionId: Namespaces.OrderedItemList.AyuLocalRecentStickers, itemId: RecentMediaItemId(fileId).rawValue)
+            }.start()
         }
     }
 }

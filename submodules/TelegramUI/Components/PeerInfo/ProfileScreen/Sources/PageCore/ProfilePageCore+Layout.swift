@@ -135,6 +135,9 @@ extension ProfilePageCore {
         } else {
             colors = ProfileHeaderView.Colors(name: theme.list.itemPrimaryTextColor, status: theme.list.itemSecondaryTextColor, premiumBadge: theme.list.itemAccentColor, levelBackground: theme.list.itemCheckColors.fillColor, levelForeground: theme.list.itemCheckColors.foregroundColor, pillFill: theme.list.itemBlocksBackgroundColor, pillText: theme.list.itemPrimaryTextColor, pillIcon: theme.list.itemAccentColor, pillGlass: .glass(tint: nil, isDark: theme.overallDarkAppearance))
             ink = theme.list.itemPrimaryTextColor
+            if snapshot.isMyProfile, let localNameTint = snapshot.localNameTint {
+                colors.name = UIColor(localNameTint)
+            }
         }
         if self.photoOpensIntoStandardPage ? (self.isPhotoExpanded || self.isOverPhoto) : self.isOverPhoto {
             if case .standard = look {

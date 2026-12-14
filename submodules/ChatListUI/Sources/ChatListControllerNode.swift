@@ -55,6 +55,7 @@ public enum ChatListContainerNodeFilter: Equatable {
 }
 
 public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+    var ayuFolderOptions = AyuFolderOptions()
     private let context: AccountContext
     private weak var controller: ChatListControllerImpl?
     let location: ChatListControllerLocation
@@ -78,6 +79,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
     
     private var itemNodes: [ChatListFilterTabEntryId: ChatListContainerItemNode] = [:]
     private var pendingItemNode: (ChatListFilterTabEntryId, ChatListContainerItemNode, Disposable)?
+    private var archiveStoryState: ChatListNodeState.StoryState?
     private(set) var availableFilters: [ChatListContainerNodeFilter] = [.all] {
         didSet {
             self.availableFiltersPromise.set(self.availableFilters)
@@ -560,12 +562,16 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
             guard let self else {
                 return []
             }
+            let options = self.ayuFolderOptions
+            let pages = !options.disableFolderSwipes && self.availableFilters.count > 1
+            let story = !options.disableStorySwipe && self.availableFilters.first?.id == self.selectedId
+                && self.controller?.isStoryPostingAvailable == true && !(self.context.sharedContext.callManager?.hasActiveCall ?? false)
             // Where this list is a tab and the tab bar takes swipes (compact, the horizontal bar), the swipe away from the
             // other folders at the first and the last one is the tab bar's, between tabs (`tabBarSwipeAllowedDirections`),
             // and so is every swipe without folders: the story camera's swipe gives way to it (with the rightward
             // direction gone at the first folder, `panGesture` never opens the camera). Anywhere else, as before.
-            if let tabBarController = self.controller?.parent as? TabBarController, tabBarController.takesSwipesBetweenTabs {
-                guard self.availableFilters.count > 1, self.canBeginHorizontalSwipe else {
+            if !options.disableTabSwipes, let tabBarController = self.controller?.parent as? TabBarController, tabBarController.takesSwipesBetweenTabs {
+                guard pages, self.canBeginHorizontalSwipe else {
                     return []
                 }
                 var directions: InteractiveTransitionGestureRecognizerDirections = [.leftCenter, .rightCenter]
@@ -577,7 +583,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                 }
                 return directions
             }
-            guard self.availableFilters.count > 1 || (self.controller?.isStoryPostingAvailable == true && !(self.context.sharedContext.callManager?.hasActiveCall ?? false)) else {
+            guard pages || story else {
                 return []
             }
             guard case .chatList(.root) = self.location else {
@@ -595,13 +601,16 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                 return []
             }
             if self.currentItemNode.isDragging || self.currentItemNode.isDeceleratingAfterTracking {
-                if self.availableFilters.count <= 1 {
+                if !pages {
                     return []
                 } else if self.availableFilters.first?.id == self.selectedId {
                     return [.leftCenter]
                 }
             }
-            if self.availableFilters.count > 1 {
+            if pages {
+                if options.disableStorySwipe && self.availableFilters.first?.id == self.selectedId {
+                    return [.leftCenter]
+                }
                 return [.leftCenter, .rightCenter]
             } else {
                 return [.rightEdge]
@@ -659,10 +668,11 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
     /// folder a free account may switch to, with locked ones after it, the swipe left stays the pager's: it shows the
     /// folders limit.
     var tabBarSwipeAllowedDirections: InteractiveTransitionGestureRecognizerDirections {
+        if self.ayuFolderOptions.disableTabSwipes { return [] }
         if !self.transitionFraction.isZero || self.isSwitchingCurrentItemFilterByDragging || !self.canBeginHorizontalSwipe {
             return []
         }
-        if self.availableFilters.count <= 1 {
+        if self.ayuFolderOptions.disableFolderSwipes || self.availableFilters.count <= 1 {
             return [.leftCenter, .rightCenter]
         }
         var directions: InteractiveTransitionGestureRecognizerDirections = []
@@ -676,10 +686,11 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
     }
     
     @objc private func panGesture(_ recognizer: InteractiveTransitionGestureRecognizer) {
-        let filtersLimit = self.filtersLimit.flatMap({ $0 + 1 }) ?? Int32(self.availableFilters.count)
-        let maxFilterIndex = min(Int(filtersLimit), self.availableFilters.count) - 1
+        let filtersLimit = self.filtersLimit.map { Int($0) + 1 } ?? self.availableFilters.count
+        let maxFilterIndex = min(filtersLimit, self.availableFilters.count) - 1
 
         let canOpenStoryCamera = self.validLayout?.0.metrics.widthClass == .compact
+            && !self.ayuFolderOptions.disableStorySwipe
             && self.availableFilters.first?.id == self.selectedId
             && !recognizer.currentAllowedDirections.intersection(.right).isEmpty
             && self.controller?.isStoryPostingAvailable == true
@@ -768,11 +779,15 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                     }
                 }
                 
-                if selectedIndex >= maxFilterIndex && translation.x < 0.0 {
+                // A camera drag may reverse before the camera actually opens.
+                if self.ayuFolderOptions.disableFolderSwipes {
+                    transitionFraction = 0.0
+                    self.transitionFractionOffset = 0.0
+                } else if selectedIndex >= maxFilterIndex && translation.x < 0.0 {
                     let overscroll = -translation.x
                     transitionFraction = -rubberBandingOffset(offset: overscroll, bandingStart: 0.0) / layout.size.width
                     
-                    if let filtersLimit = self.filtersLimit, selectedIndex >= filtersLimit - 1 {
+                    if maxFilterIndex < self.availableFilters.count - 1 {
                         transitionFraction = 0.0
                         self.transitionFractionOffset = 0.0
                         recognizer.isEnabled = false
@@ -823,7 +838,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                     }
                 } else {
                     if abs(translation.x) > layout.size.width / 2.0 {
-                        directionIsToRight = translation.x > layout.size.width / 2.0
+                        directionIsToRight = translation.x < 0.0
                     }
                 }
                 
@@ -845,7 +860,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                 }
                 var applyNodeAsCurrent: ChatListFilterTabEntryId?
                 
-                if let directionIsToRight = directionIsToRight {
+                if !self.ayuFolderOptions.disableFolderSwipes, let directionIsToRight {
                     var updatedIndex = selectedIndex
                     if directionIsToRight {
                         updatedIndex = min(updatedIndex + 1, maxFilterIndex)
@@ -967,8 +982,29 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
         }
     }
     
+    // The archive row belongs to All Chats, even if a different folder
+    // opens first or the pager has already discarded the All Chats page.
+    func updateArchiveStoryState(_ state: ChatListNodeState.StoryState?) {
+        self.archiveStoryState = state
+        if let node = self.itemNodes[.all] {
+            self.applyArchiveStoryState(to: node)
+        }
+        if let (id, node, _) = self.pendingItemNode, id == .all {
+            self.applyArchiveStoryState(to: node)
+        }
+    }
+
+    private func applyArchiveStoryState(to itemNode: ChatListContainerItemNode) {
+        guard case .chatList(.root) = self.location, itemNode.listNode.chatListFilter == nil else { return }
+        itemNode.listNode.updateState { state in
+            var state = state
+            state.archiveStoryState = self.archiveStoryState
+            return state
+        }
+    }
+
     public func updateAvailableFilters(_ availableFilters: [ChatListContainerNodeFilter], limit: Int32?) {
-        if self.availableFilters != availableFilters {
+        if self.availableFilters != availableFilters || self.filtersLimit != limit {
             let apply: () -> Void = { [weak self] in
                 guard let strongSelf = self else {
                     return
@@ -979,7 +1015,8 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                     strongSelf.update(layout: layout, navigationBarHeight: navigationBarHeight, visualNavigationHeight: visualNavigationHeight, originalNavigationHeight: originalNavigationHeight, cleanNavigationBarHeight: cleanNavigationBarHeight, insets: insets, isReorderingFilters: isReorderingFilters, isEditing: isEditing, inlineNavigationLocation: inlineNavigationLocation, inlineNavigationTransitionFraction: inlineNavigationTransitionFraction, storiesInset: storiesInset, transition: .immediate)
                 }
             }
-            if !availableFilters.contains(where: { $0.id == self.selectedId }) {
+            let selectable = availableFilters.prefix(limit.map { Int($0) + 1 } ?? availableFilters.count)
+            if !selectable.contains(where: { $0.id == self.selectedId }) {
                 self.switchToFilter(id: .all, completion: {
                     apply()
                 })
@@ -1041,8 +1078,14 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
     public func switchToFilter(id: ChatListFilterTabEntryId, animated: Bool = true, completion: (() -> Void)? = nil) {
         self.onFilterSwitch?()
         if id != self.selectedId, let index = self.availableFilters.firstIndex(where: { $0.id == id }) {
+            if let limit = self.filtersLimit, index > Int(limit) {
+                self.displayFilterLimit?()
+                completion?()
+                return
+            }
             if let itemNode = self.itemNodes[id] {
                 guard let (layout, navigationBarHeight, visualNavigationHeight, originalNavigationHeight, cleanNavigationBarHeight, insets, isReorderingFilters, isEditing, inlineNavigationLocation, inlineNavigationTransitionFraction, storiesInset) = self.validLayout else {
+                    completion?()
                     return
                 }
                 
@@ -1066,6 +1109,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                 }, openArchiveSettings: { [weak self] in
                     self?.openArchiveSettings()
                 }, autoSetReady: !animated, isMainTab: index == 0)
+                self.applyArchiveStoryState(to: itemNode)
                 self.applyUnreadOnly(itemNode: itemNode)
                 self.pendingItemNode?.2.dispose()
                 let disposable = MetaDisposable()
@@ -1086,6 +1130,10 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                     
                     strongSelf.pendingItemNode?.2.dispose()
                     strongSelf.pendingItemNode = nil
+                    if let limit = strongSelf.filtersLimit, !strongSelf.availableFilters.prefix(Int(limit) + 1).contains(where: { $0.id == id }) {
+                        completion?()
+                        return
+                    }
                     itemNode.listNode.tempTopInset = strongSelf.tempTopInset
                     
                     strongSelf.scrollToNavigationBarOffset(itemNode: itemNode)
@@ -1213,6 +1261,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                     }, openArchiveSettings: { [weak self] in
                         self?.openArchiveSettings()
                     }, autoSetReady: false, isMainTab: i == 0)
+                    self.applyArchiveStoryState(to: itemNode)
                     itemNode.listNode.tempTopInset = self.tempTopInset
                     self.itemNodes[id] = itemNode
                 }
@@ -1747,6 +1796,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                         let id: HorizontalTabsComponent.Tab.Id
                         let title: HorizontalTabsComponent.Tab.Title
                         var badge: HorizontalTabsComponent.Tab.Badge?
+                        var accessibilityLabel: String?
                         var accessibilityValue: String?
                         var isMainTab = false
                         switch entry {
@@ -1754,15 +1804,18 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                             id = Int32.min
                             title = HorizontalTabsComponent.Tab.Title(text: self.presentationData.strings.ChatList_Tabs_All, entities: [], enableAnimations: false)
                             isMainTab = true
-                        case let .filter(idValue, text, unread):
+                        case let .filter(idValue, fullTitle, unread, appearance):
                             id = AnyHashable(idValue)
-                            title = HorizontalTabsComponent.Tab.Title(text: text.text, entities: text.entities, enableAnimations: text.enableAnimations)
-                            if unread.value != 0 {
+                            accessibilityLabel = fullTitle.text
+                            let text = appearance?.title ?? fullTitle
+                            let color = appearance?.color.map { self.context.peerNameColors.getChatFolderTag($0, dark: self.presentationData.theme.overallDarkAppearance).main }
+                            title = HorizontalTabsComponent.Tab.Title(text: text.text, entities: text.entities, enableAnimations: text.enableAnimations, indicatorColor: color)
+                            if unread.badgeValue > 0 {
                                 badge = HorizontalTabsComponent.Tab.Badge(
-                                    title: "\(unread.value)",
+                                    title: "\(unread.badgeValue)",
                                     isAccent: unread.hasUnmuted
                                 )
-                                accessibilityValue = self.presentationData.strings.VoiceOver_Chat_UnreadMessages(Int32(clamping: unread.value))
+                                accessibilityValue = self.presentationData.strings.VoiceOver_Chat_UnreadMessages(Int32(clamping: unread.badgeValue))
                             }
                         }
                         
@@ -1775,14 +1828,12 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                                     return
                                 }
                                 
-                                let isPremium = self.context.isPremium
-                                
                                 let mappedId: ChatListFilterTabEntryId = entry.id
                                 
                                 var isDisabled = false
                                 if let filtersLimit = tabContainerData.2 {
                                     if let folderIndex = folderFilterIndex(mappedId, tabContainerData.0) {
-                                        isDisabled = !isPremium && folderIndex >= filtersLimit
+                                        isDisabled = folderIndex >= filtersLimit
                                     }
                                 }
                                 
@@ -1814,20 +1865,18 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                                     return
                                 }
                                 
-                                let isPremium = self.context.isPremium
-                                
                                 let mappedId: Int32?
                                 switch entry {
                                 case .all:
                                     mappedId = nil
-                                case let .filter(idValue, _, _):
+                                case let .filter(idValue, _, _, _):
                                     mappedId = idValue
                                 }
                                 
                                 var isDisabled = false
                                 if let filtersLimit = tabContainerData.2 {
                                     if let folderIndex = folderFilterIndex(entry.id, tabContainerData.0) {
-                                        isDisabled = !isPremium && folderIndex >= filtersLimit
+                                        isDisabled = folderIndex >= filtersLimit
                                     }
                                 }
                                 
@@ -1841,6 +1890,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                                     self.controller?.askForFilterRemoval(id: id)
                                 }
                             },
+                            accessibilityLabel: accessibilityLabel,
                             accessibilityValue: accessibilityValue,
                             deleteAccessibilityLabel: self.presentationData.strings.Common_Delete,
                             contextAccessibilityLabel: self.presentationData.strings.Common_More
@@ -2300,7 +2350,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                 break
             case let .filter(id):
                 if let value = folders.first(where: { $0.id == .filter(id) }) {
-                    if case let .filter(_, text, _) = value {
+                    if case let .filter(_, text, _, _) = value {
                         folder = (id, text.text)
                     }
                 }

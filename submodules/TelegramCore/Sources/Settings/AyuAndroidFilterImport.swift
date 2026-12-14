@@ -28,7 +28,37 @@ public struct AyuAndroidFilterImport {
     }
 
     public static let maximumFileSize = 1_048_576
-    private static let maximumRuleCount = 1_000
+    fileprivate static let maximumRuleCount = 1_000
+
+    // AyuGram Android encodes the hostname as the first path segment after "import/".
+    // Build a fresh HTTPS URL from the allowed parts, never by rewriting the scheme.
+    public static func downloadURL(for link: URL) -> URL? {
+        let address = link.absoluteString
+        let authority = "tg://ayu"
+        let route = "/filters/import/"
+        guard address.utf8.count <= 4096, address.prefix(authority.count).lowercased() == authority,
+              address.dropFirst(authority.count).hasPrefix(route) else {
+            return nil
+        }
+        let parts = address.dropFirst(authority.count + route.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else {
+            return nil
+        }
+        let host = parts[0].lowercased()
+        guard ["dpaste.com", "gist.githubusercontent.com", "pastebin.com", "nekobin.com"].contains(host) else {
+            return nil
+        }
+        let path = parts.dropFirst()
+        for segment in path {
+            guard !segment.isEmpty, segment != ".", segment != "..", segment.utf8.allSatisfy({ byte in
+                (65 ... 90).contains(byte) || (97 ... 122).contains(byte) || (48 ... 57).contains(byte)
+                    || byte == 45 || byte == 46 || byte == 95 || byte == 126
+            }) else {
+                return nil
+            }
+        }
+        return URL(string: "https://\(host)/\(path.joined(separator: "/"))")
+    }
 
     public let chatGroups: [AyuAndroidFilterImportChatGroup]
     private let rules: [AyuMessageFilterRule]
@@ -89,7 +119,7 @@ public struct AyuAndroidFilterImport {
         }
 
         var rules: [AyuMessageFilterRule] = []
-        var rejectedSharedIds: Set<UUID> = []
+        var rejectedSharedIds = export.malformedSharedIds
         var ruleCountByDialog: [Int64: Int] = [:]
         var duplicateCount = 0
         var conflictCount = 0
@@ -171,6 +201,13 @@ public struct AyuAndroidFilterImport {
             } else if let existingRules = existingById[sourceRule.id] {
                 if existingRules.allSatisfy({ $0 == sourceRule }) {
                     duplicateCount += 1
+                } else if existingRules.count == 1, let local = existingRules.first,
+                          local.androidSharedRule == sourceRule {
+                    // This is our own v2 representation. Preserve the original
+                    // literal matcher and any local origin. Only an exact
+                    // local match above may receive imported exclusions.
+                    duplicateCount += 1
+                    sharedRules.removeValue(forKey: sourceRule.id)
                 } else {
                     conflictCount += 1
                     sharedRules.removeValue(forKey: sourceRule.id)
@@ -240,8 +277,7 @@ public struct AyuAndroidFilterImport {
     }
 
     private static func isSupported(_ rule: AyuMessageFilterRule) -> Bool {
-        let androidMarkers = ["<button>", "</button>", "<type>", "</type>"]
-        guard !rule.text.isEmpty, !androidMarkers.contains(where: { rule.text.range(of: $0, options: .caseInsensitive) != nil }) else {
+        guard !rule.text.isEmpty else {
             return false
         }
         return AyuMessageFilterRule.isValidRegularExpression(rule.text, caseInsensitive: rule.caseInsensitive)
@@ -254,6 +290,7 @@ public struct AyuAndroidFilterImport {
 
         var rules: [AyuMessageFilterRule] = []
         var exclusions: [AndroidExclusion] = []
+        var malformedSharedIds: Set<UUID> = []
         var invalidCount = 0
         var invalidExclusionCount = 0
         let peerHints: [String: String]
@@ -275,6 +312,13 @@ public struct AyuAndroidFilterImport {
                     self.rules.append(rule)
                 } else {
                     self.invalidCount += 1
+                    // A broken shared row must not redirect its exclusions to a
+                    // different rule already stored on the device with the same id.
+                    if let fields = try? rowDecoder.container(keyedBy: AyuMessageFilterRule.AndroidCodingKeys.self),
+                       let id = try? fields.decode(UUID.self, forKey: .id),
+                       ((try? fields.decode(Int64.self, forKey: .dialogId)) ?? 0) == 0 {
+                        self.malformedSharedIds.insert(id)
+                    }
                 }
             }
             if var rows = try? container.nestedUnkeyedContainer(forKey: .exclusions) {
@@ -313,7 +357,7 @@ public struct AyuAndroidFilterImport {
     }
 }
 
-private extension AyuMessageFilterRule {
+fileprivate extension AyuMessageFilterRule {
     enum AndroidCodingKeys: String, CodingKey {
         case id, dialogId, text, reversed, caseInsensitive, enabled
     }
@@ -336,5 +380,89 @@ private extension AyuMessageFilterRule {
             enabled: try container.decode(Bool.self, forKey: .enabled),
             isRegex: true
         )
+    }
+
+    var androidSharedRule: AyuMessageFilterRule? {
+        guard self.peerId == nil, !self.text.isEmpty else { return nil }
+        let pattern: String
+        if self.isRegex {
+            pattern = self.text
+        } else {
+            // A Goldagram button/type selector checks metadata, not visible
+            // text. A regex could instead hide a message quoting that tag.
+            let lower = self.text.lowercased()
+            guard !["<button>", "</button>", "<type>", "</type>"].contains(where: { lower.contains($0) }) else {
+                return nil
+            }
+            pattern = NSRegularExpression.escapedPattern(for: self.text)
+        }
+        // The v2 format omits androidSourceId. Compare exactly the fields
+        // we can round-trip, including the local rule ID and all three flags.
+        return AyuMessageFilterRule(id: self.id, text: pattern, reversed: self.reversed,
+                                    caseInsensitive: self.caseInsensitive, enabled: self.enabled, isRegex: true)
+    }
+}
+
+// Only shared rules have a portable scope. Never encode a local peer, a peer
+// hint, an exclusion or a removal command in the data the user can share.
+public struct AyuAndroidFilterExport {
+    public let data: Data
+    public let ruleCount: Int
+    public let convertedCount: Int
+    public let skippedCount: Int
+    public let chatRuleCount: Int
+    public let exclusionCount: Int
+
+    private struct Row: Encodable {
+        let rule: AyuMessageFilterRule
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: AyuMessageFilterRule.AndroidCodingKeys.self)
+            try container.encode(self.rule.id.uuidString.lowercased(), forKey: .id)
+            // Android's Gson export uses serializeNulls(). Omitting this key
+            // makes the filter's scope ambiguous to the existing iOS importer.
+            try container.encodeNil(forKey: .dialogId)
+            try container.encode(self.rule.text, forKey: .text)
+            try container.encode(self.rule.reversed, forKey: .reversed)
+            try container.encode(self.rule.caseInsensitive, forKey: .caseInsensitive)
+            try container.encode(self.rule.enabled, forKey: .enabled)
+        }
+    }
+
+    private struct Backup: Encodable {
+        let version = 2
+        let filters: [Row]
+        let exclusions: [String] = []
+        let peers: [String: String] = [:]
+    }
+
+    public init(sharedFrom filters: AyuMessageFilters) throws {
+        let shared = filters.rules.filter { $0.peerId == nil }
+        let counts = Dictionary(grouping: filters.rules, by: \.id).mapValues(\.count)
+        var rows: [Row] = []
+        var convertedCount = 0
+        for original in shared {
+            guard counts[original.id] == 1, let rule = original.androidSharedRule else { continue }
+            guard AyuMessageFilterRule.isValidRegularExpression(rule.text, caseInsensitive: rule.caseInsensitive) else {
+                continue
+            }
+            guard rows.count < AyuAndroidFilterImport.maximumRuleCount else {
+                throw AyuAndroidFilterImport.Error.tooManyRules
+            }
+            if !original.isRegex { convertedCount += 1 }
+            rows.append(Row(rule: rule))
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(Backup(filters: rows))
+        guard data.count <= AyuAndroidFilterImport.maximumFileSize else {
+            throw AyuAndroidFilterImport.Error.fileTooLarge
+        }
+        self.data = data
+        self.ruleCount = rows.count
+        self.convertedCount = convertedCount
+        self.skippedCount = shared.count - rows.count
+        self.chatRuleCount = filters.rules.count - shared.count
+        self.exclusionCount = filters.exclusions.count
     }
 }

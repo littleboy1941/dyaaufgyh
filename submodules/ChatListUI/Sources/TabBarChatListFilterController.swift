@@ -7,6 +7,133 @@ import TelegramPresentationData
 import AccountContext
 import TelegramUIPreferences
 import TelegramCore
+import ChatListFilterTabContainerNode
+import HorizontalTabsComponent
+
+public func ayuChatListFolderLimit(isPremium: Bool?, position: Int?, maxFolders: Int32) -> Int32? {
+    // Keep Telegram's server order until the account loads. For an explicit local position,
+    // use the same provisional bound as the settings picker so All Chats stays reachable.
+    if isPremium == true || (isPremium == nil && position == nil) {
+        return nil
+    }
+    return max(0, maxFolders)
+}
+
+public func ayuOrderedChatListFilterItems(_ items: [(ChatListFilter, Int, Bool)], position: Int?, folderLimit: Int32?) -> [(ChatListFilter, Int, Bool)] {
+    let serverPosition = items.firstIndex(where: { $0.0 == .allChats }) ?? 0
+    let index = position ?? (folderLimit == nil ? serverPosition : 0)
+    var items = items.filter { $0.0 != .allChats }
+    // The pager reserves one reachable slot for All Chats before any locked folders.
+    let lastIndex = min(items.count, folderLimit.map { Int($0) } ?? items.count)
+    items.insert((.allChats, 0, false), at: max(0, min(index, lastIndex)))
+    return items
+}
+
+/// Keep folders that were hidden, added during the drag or not part of it in their server slots.
+/// A local All Chats position must never be synced to the account's other devices.
+func ayuServerFolderOrder(_ filters: [ChatListFilter], reorderedIds: [Int32], keepAllChats: Bool) -> [ChatListFilter] {
+    var moved = Set<Int32>()
+    let changes = reorderedIds.compactMap { id -> ChatListFilter? in
+        guard !(keepAllChats && id == 0), let folder = filters.first(where: { $0.id == id }),
+              moved.insert(id).inserted else {
+            return nil
+        }
+        return folder
+    }
+    var order = changes.makeIterator()
+    return filters.map { filter in
+        guard moved.contains(filter.id) else { return filter }
+        return order.next() ?? filter
+    }
+}
+
+/// The gesture may still name removed or unavailable tabs. Keep the saved index (including
+/// "always last") when an ordinary folder was dragged across All Chats.
+func ayuFolderDragOrder(visible: [Int32], reordered: [Int32], movedAllChats: Bool, position: Int?, allowFirstLocalMove: Bool = false, allChatsDrop: [Int32]? = nil) -> (ids: [Int32], position: Int?) {
+    var remaining = Set(visible)
+    let ids = reordered.filter { remaining.remove($0) != nil }
+    guard position != nil || allowFirstLocalMove, movedAllChats, remaining.isEmpty else { return (ids, position) }
+    // Settings already pins All Chats after every gesture. On the tab bar,
+    // derive its device-only position from the last drag of that tab itself.
+    // Use the final order for all synced folders in either case.
+    var pending = Set(visible)
+    let dropped = (allChatsDrop ?? ids).filter { pending.remove($0) != nil }
+    guard pending.isEmpty, let target = dropped.firstIndex(of: 0),
+          target != visible.firstIndex(of: 0) else {
+        return (ids, position)
+    }
+    return (ids, target)
+}
+
+typealias AyuFolderTabReordering = HorizontalTabsComponent.Reordering
+
+/// Compare the net change to the start of editing, not to a remote refresh.
+/// Crossing All Chats is a real move only when that tab participates in sync.
+func ayuFolderSyncOrder(original: [Int32], reordered: [Int32], keepAllChats: Bool) -> [Int32]? {
+    var remaining = Set(original)
+    if keepAllChats { remaining.remove(0) }
+    let after = reordered.filter { remaining.remove($0) != nil }
+    let participating = Set(after)
+    let before = original.filter { participating.contains($0) }
+    return before == after ? nil : after
+}
+
+func ayuFolderTabMoves(_ session: AyuFolderTabReordering) -> (original: [Int32], ids: [Int32], allChatsDrop: [Int32]?)? {
+    guard let initial = session.initialIds, let reordered = session.ids, !session.lastDropOrders.isEmpty else { return nil }
+    let allChats = AnyHashable(Int32.min)
+    func folderId(_ item: AnyHashable) -> Int32? {
+        guard let id = item.base as? Int32 else { return nil }
+        return id == Int32.min ? 0 : id
+    }
+    let allChatsDrop = session.lastDropOrders[allChats]?.compactMap(folderId)
+    return (initial.compactMap(folderId), reordered.compactMap(folderId), allChatsDrop)
+}
+
+public func updateChatListFolderTabOrder(context: AccountContext, tabs: HorizontalTabsComponent.View, entries: [ChatListFilterTabEntry], limit: Int32?) -> Signal<Never, NoError> {
+    guard let moves = ayuFolderTabMoves(tabs.reordering) else { return .complete() }
+    let visible = entries.prefix(limit.map { max(0, Int($0)) + 1 } ?? entries.count).map { entry -> Int32 in
+        switch entry.id {
+        case .all: return 0
+        case let .filter(id): return id
+        }
+    }
+    return ayuSaveFolderOrder(context: context, original: moves.original, visible: visible, reordered: moves.ids, movedAllChats: moves.allChatsDrop != nil, allChatsDrop: moves.allChatsDrop)
+}
+
+/// Both the tab bar and Settings → Folders keep the device-only position out of the synced order.
+func ayuSaveFolderOrder(context: AccountContext, original: [Int32], visible: [Int32], reordered: [Int32], movedAllChats: Bool, localDraft: Bool? = nil, allChatsDrop: [Int32]? = nil) -> Signal<Never, NoError> {
+    return context.engine.data.get(
+        TelegramEngine.EngineData.Item.Configuration.Ayu(),
+        TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
+    )
+    |> mapToSignal { settings, accountPeer -> Signal<Never, NoError> in
+        let allowFirstLocalMove = accountPeer?.isPremium == false && settings.localPremium
+        if let localDraft, localDraft != (settings.ayuAllChatsPosition != nil || allowFirstLocalMove) {
+            // The account's subscription or the override changed while the editor was open.
+            return .complete()
+        }
+        let drag = ayuFolderDragOrder(visible: visible, reordered: reordered, movedAllChats: movedAllChats, position: settings.ayuAllChatsPosition, allowFirstLocalMove: allowFirstLocalMove, allChatsDrop: allChatsDrop)
+        let keepAllChats = settings.ayuAllChatsPosition != nil || accountPeer?.isPremium != true
+        let saveOrder: Signal<Never, NoError>
+        if let order = ayuFolderSyncOrder(original: original, reordered: drag.ids, keepAllChats: keepAllChats) {
+            saveOrder = context.engine.peers.updateChatListFiltersInteractively { currentFilters in
+                return ayuServerFolderOrder(currentFilters, reorderedIds: order, keepAllChats: keepAllChats)
+            } |> ignoreValues
+        } else {
+            saveOrder = .complete()
+        }
+        guard drag.position != settings.ayuAllChatsPosition else {
+            return saveOrder
+        }
+        return saveOrder |> then(context.engine.ayuUpdateSettings { previous in
+            guard previous.ayuAllChatsPosition == settings.ayuAllChatsPosition,
+                  previous.ayuAllChatsPosition != nil || previous.localPremium else { return previous }
+            var updated = previous
+            updated.ayuAllChatsPosition = drag.position
+            return updated
+        })
+    }
+}
 
 public func chatListFilterItems(context: AccountContext) -> Signal<(Int, [(ChatListFilter, Int, Bool)]), NoError> {
     // A folder never names a secret chat. ChatListFilterPredicate resolves a secret chat's identity

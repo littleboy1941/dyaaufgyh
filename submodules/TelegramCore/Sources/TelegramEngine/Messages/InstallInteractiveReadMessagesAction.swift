@@ -3,7 +3,7 @@ import Postbox
 internal import TelegramApi
 import SwiftSignalKit
 
-func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManager: AccountStateManager, peerId: PeerId, threadId: Int64?) -> Disposable {
+func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManager: AccountStateManager, accountPeerId: PeerId, peerId: PeerId, threadId: Int64?) -> Disposable {
     return postbox.installStoreMessageAction(peerId: peerId, { messages, transaction in
         var consumeMessageIds: [MessageId] = []
         var readReactionOrPollVotesIds: [MessageId] = []
@@ -99,6 +99,10 @@ func _internal_installInteractiveReadMessagesAction(postbox: Postbox, stateManag
             }
         }
         
+        // A read from another namespace advances the cloud marker too.
+        if !readMessageIndexByNamespace.isEmpty && ayuSuppressAutomaticChatRead(transaction: transaction, peerId: peerId, accountPeerId: accountPeerId) {
+            return
+        }
         for (_, index) in readMessageIndexByNamespace {
             if let threadId {
                 var newCountIsZero = false

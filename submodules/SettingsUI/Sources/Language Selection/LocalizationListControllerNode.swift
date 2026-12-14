@@ -340,6 +340,11 @@ private final class LocalizationListSearchContainerNode: SearchDisplayController
     }
 }
 
+private struct LanguageListTranslationAccess: Equatable {
+    let visible: Bool
+    let available: Bool
+}
+
 private struct LanguageListNodeTransition {
     let deletions: [ListViewDeleteItem]
     let insertions: [ListViewInsertItem]
@@ -466,7 +471,6 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
         
         let translationConfiguration = TranslationConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
         var translateButtonAvailable = false
-        var chatTranslationAvailable = false
         
         switch translationConfiguration.manual {
         case .enabled, .alternative:
@@ -479,35 +483,39 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
             break
         }
         
-        switch translationConfiguration.auto {
-        case .enabled:
-            chatTranslationAvailable = true
-        case .system:
-            if #available(iOS 18.0, *) {
-                chatTranslationAvailable = true
-            }
-        default:
-            break
+        let translationInputs = context.engine.data.subscribe(
+            TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
+            TelegramEngine.EngineData.Item.Configuration.Ayu(),
+            TelegramEngine.EngineData.Item.Configuration.App()
+        )
+        let translationAccessSignal: Signal<LanguageListTranslationAccess, NoError> = translationInputs
+        |> map { peer, settings, app -> LanguageListTranslationAccess in
+            let telegramAvailable = canTranslateChats(appConfiguration: app)
+            let route = AyuChatTranslationRoute(isPremium: peer?.isPremium == true, autoTranslate: false, deviceAvailable: settings.ayuDeviceTranslationAvailable, telegramAvailable: telegramAvailable)
+            let visible = telegramAvailable || route == .device
+            return LanguageListTranslationAccess(visible: visible, available: route != .unavailable)
         }
-        
+        |> distinctUntilChanged
+
         let previousState = Atomic<LocalizationListState?>(value: nil)
         let previousEntriesHolder = Atomic<([LanguageListEntry], PresentationTheme, PresentationStrings)?>(value: nil)
-        self.listDisposable = combineLatest(
+        let listInputs = combineLatest(
             queue: .mainQueue(),
             context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.LocalizationList()),
-            context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)),
+            translationAccessSignal,
             context.sharedContext.accountManager.sharedData(keys: [SharedDataKeys.localizationSettings, ApplicationSpecificSharedDataKeys.translationSettings]),
             self.presentationDataValue.get(),
             self.applyingCode.get(),
             revealedCode.get(),
             self.isEditing.get()
-        ).start(next: { [weak self] localizationListState, peer, sharedData, presentationData, applyingCode, revealedCode, isEditing in
+        )
+        self.listDisposable = listInputs.start(next: { [weak self] localizationListState, translationAccess, sharedData, presentationData, applyingCode, revealedCode, isEditing in
             guard let strongSelf = self else {
                 return
             }
             
-            let isPremium = peer?.isPremium ?? false
-                        
+            let chatTranslationAvailable = translationAccess.visible
+            let canTranslateEntireChat = translationAccess.available
             var entries: [LanguageListEntry] = []
             var activeLanguageCode: String?
             if let localizationSettings = sharedData.entries[SharedDataKeys.localizationSettings]?.get(LocalizationSettings.self) {
@@ -520,7 +528,7 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
             var ignoredLanguages: [String] = []
             if let translationSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.translationSettings]?.get(TranslationSettings.self) {
                 showTranslate = translationSettings.showTranslate
-                translateChats = isPremium ? translationSettings.translateChats : false
+                translateChats = canTranslateEntireChat && translationSettings.translateChats
                 if let languages = translationSettings.ignoredLanguages {
                     ignoredLanguages = languages
                 } else {
@@ -541,7 +549,7 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
                     }
                 }
             } else {
-                translateChats = isPremium
+                translateChats = canTranslateEntireChat && TranslationSettings.defaultSettings.translateChats
                 if let activeLanguage = activeLanguageCode, supportedTranslationLanguages.contains(activeLanguage) {
                     ignoredLanguages = [activeLanguage]
                 }
@@ -562,7 +570,7 @@ final class LocalizationListControllerNode: ViewControllerTracingNode {
                         entries.append(.translate(text: presentationData.strings.Localization_ShowTranslate, value: showTranslate))
                     }
                     if chatTranslationAvailable {
-                        entries.append(.translateEntire(text: presentationData.strings.Localization_TranslateEntireChat, value: translateChats, locked: !isPremium))
+                        entries.append(.translateEntire(text: presentationData.strings.Localization_TranslateEntireChat, value: translateChats, locked: !canTranslateEntireChat))
                     }
                     
                     var value = ""

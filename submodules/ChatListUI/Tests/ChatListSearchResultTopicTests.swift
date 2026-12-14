@@ -23,12 +23,26 @@ final class ChatListSearchResultTopicTests: XCTestCase {
         return EngineRenderedPeer(peerId: peer.id, peers: [peer.id: EnginePeer(peer)], associatedMedia: [:])
     }
 
-    private func message(in peerId: PeerId, threadId: Int64?, threadInfo: EngineMessage.AssociatedThreadInfo?, peers: [Peer] = []) -> EngineMessage {
+    private func message(in peerId: PeerId, threadId: Int64?, threadInfo: EngineMessage.AssociatedThreadInfo?, peers: [Peer] = [], author: EnginePeer? = nil, incoming: Bool = false) -> EngineMessage {
         var messagePeers: [PeerId: EnginePeer] = [:]
         for peer in peers {
             messagePeers[peer.id] = EnginePeer(peer)
         }
-        return EngineMessage(stableId: 1, stableVersion: 0, id: MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: 7), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: threadId, timestamp: 0, flags: [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: nil, text: "благодарю", attributes: [], media: [], peers: messagePeers, associatedMessages: [:], associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: threadInfo, associatedStories: [:])
+        return EngineMessage(stableId: 1, stableVersion: 0, id: MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: 7), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: threadId, timestamp: 0, flags: incoming ? [.Incoming] : [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: author, text: "благодарю", attributes: [], media: [], peers: messagePeers, associatedMessages: [:], associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: threadInfo, associatedStories: [:])
+    }
+
+    func testBlockListOnlyReceivesIncomingGroupRowsWithAUserAuthor() {
+        let author = EnginePeer(self.user(self.otherUserId))
+        let forum = self.channel(flags: .isForum)
+        let group = PeerId(namespace: Namespaces.Peer.CloudGroup, id: PeerId.Id._internalFromInt64Value(101))
+        let topic = self.message(in: self.channelId, threadId: 5, threadInfo: nil, peers: [forum], author: author, incoming: true)
+        let previousGroup = self.message(in: group, threadId: nil, threadInfo: nil, author: author, incoming: true)
+        let direct = self.message(in: self.otherUserId, threadId: nil, threadInfo: nil, author: author, incoming: true)
+        XCTAssertEqual(ayuSearchGroupMessagesByAuthor([topic, topic, previousGroup, direct]), [self.otherUserId: Set([topic.id, previousGroup.id])])
+        let outgoing = self.message(in: self.channelId, threadId: 5, threadInfo: nil, peers: [forum], author: author)
+        let channelAuthor = self.message(in: self.channelId, threadId: 5, threadInfo: nil, peers: [forum], author: EnginePeer(forum), incoming: true)
+        let monoforum = self.message(in: self.channelId, threadId: 5, threadInfo: nil, peers: [self.channel(flags: .isMonoforum)], author: author, incoming: true)
+        XCTAssertTrue(ayuSearchGroupMessagesByAuthor([outgoing, channelAuthor, monoforum, direct]).isEmpty)
     }
 
     func testAForumMessageNamesItsTopic() {

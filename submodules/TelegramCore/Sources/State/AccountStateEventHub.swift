@@ -55,6 +55,13 @@ final class AccountStateEventHub {
     private let updateConfigRequested: (() -> Void)?
     private let isPremiumUpdated: (() -> Void)?
 
+    // Archive prefetch follows newly inserted incoming ids, independently of
+    // whether the conversation is muted. Never enumerate existing history.
+    private let ayuIncomingArchiveIdsPipe = ValuePipe<[MessageId]>()
+    var ayuIncomingArchiveIds: Signal<[MessageId], NoError> {
+        return self.ayuIncomingArchiveIdsPipe.signal()
+    }
+
     private let notificationMessagesPipe = ValuePipe<[([Message], PeerGroupId, Bool, MessageHistoryThreadData?)]>()
     var notificationMessages: Signal<[([Message], PeerGroupId, Bool, MessageHistoryThreadData?)], NoError> {
         return self.notificationMessagesPipe.signal()
@@ -228,6 +235,9 @@ final class AccountStateEventHub {
     /// result reaches `notificationMessages` on the queue and is followed there by `completed`, then hands the
     /// events that need no storage read to their pipes.
     func dispatch(_ events: AccountFinalStateEvents, completed: @escaping () -> Void) {
+        if !events.addedIncomingMessageIds.isEmpty {
+            self.ayuIncomingArchiveIdsPipe.putNext(Array(events.addedIncomingMessageIds.suffix(8)))
+        }
         let signal = self.postbox.transaction { transaction -> [([Message], PeerGroupId, Bool, MessageHistoryThreadData?)] in
             var messageList: [([Message], PeerGroupId, Bool, MessageHistoryThreadData?)] = []
 

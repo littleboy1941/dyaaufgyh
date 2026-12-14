@@ -239,10 +239,10 @@ extension SettingsScreenComponent.View {
             if section.isEmpty {
                 // Add Another Account and its comment (Premium-aware, today's), then Log Out.
                 var hasPremiumAccounts = false
-                if data.peer?.isPremium == true && !context.account.testingEnvironment {
+                if (data.peer?.isPremium == true || data.ayuLocalPremiumBadge) && !context.account.testingEnvironment {
                     hasPremiumAccounts = true
                 }
-                for (accountContext, peer, _) in data.globalSettings?.accountsAndPeers ?? [] where !accountContext.account.testingEnvironment && peer.isPremium {
+                for (accountContext, peer, _) in data.globalSettings?.accountsAndPeers ?? [] where !accountContext.account.testingEnvironment && (peer.isPremium || accountContext.ayuLocalPremium) {
                     hasPremiumAccounts = true
                     break
                 }

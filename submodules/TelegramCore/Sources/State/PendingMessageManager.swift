@@ -249,6 +249,7 @@ public final class PendingMessageManager {
     private let localInputActivityManager: PeerInputActivityManager
     private let messageMediaPreuploadManager: MessageMediaPreuploadManager
     private let revalidationContext: MediaReferenceRevalidationContext
+    private let acknowledgedCloudSend: () -> Void
     
     private let queue = Queue()
     
@@ -276,7 +277,7 @@ public final class PendingMessageManager {
     
     private let correlationIdToSentMessageId: Atomic<CorrelationIdToSentMessageId> = Atomic(value: CorrelationIdToSentMessageId())
     
-    init(network: Network, postbox: Postbox, accountPeerId: PeerId, auxiliaryMethods: AccountAuxiliaryMethods, stateManager: AccountStateManager, localInputActivityManager: PeerInputActivityManager, messageMediaPreuploadManager: MessageMediaPreuploadManager, revalidationContext: MediaReferenceRevalidationContext) {
+    init(network: Network, postbox: Postbox, accountPeerId: PeerId, auxiliaryMethods: AccountAuxiliaryMethods, stateManager: AccountStateManager, localInputActivityManager: PeerInputActivityManager, messageMediaPreuploadManager: MessageMediaPreuploadManager, revalidationContext: MediaReferenceRevalidationContext, acknowledgedCloudSend: @escaping () -> Void) {
         Logger.shared.log("PendingMessageManager", "create instance")
         self.network = network
         self.postbox = postbox
@@ -286,6 +287,7 @@ public final class PendingMessageManager {
         self.localInputActivityManager = localInputActivityManager
         self.messageMediaPreuploadManager = messageMediaPreuploadManager
         self.revalidationContext = revalidationContext
+        self.acknowledgedCloudSend = acknowledgedCloudSend
 
         let queue = self.queue
         self.allTypingDraftsDisposable.set(
@@ -1442,7 +1444,7 @@ public final class PendingMessageManager {
                                     var messageEntities: [Api.MessageEntity]?
                                     for attribute in message.attributes {
                                         if let attribute = attribute as? TextEntitiesMessageAttribute {
-                                            messageEntities = apiTextAttributeEntities(attribute, associatedPeers: message.peers)
+                                            messageEntities = ayuApiTextAttributeEntities(attribute, transaction: transaction, accountPeerId: accountPeerId, peerId: message.id.peerId, text: text, associatedPeers: message.peers)
                                         }
                                     }
                                     
@@ -1785,7 +1787,13 @@ public final class PendingMessageManager {
                     } else if let attribute = attribute as? ForwardSourceInfoAttribute {
                         forwardSourceInfoAttribute = attribute
                     } else if let attribute = attribute as? TextEntitiesMessageAttribute {
-                        messageEntities = apiTextAttributeEntities(attribute, associatedPeers: message.peers)
+                        let outgoingText: String
+                        switch content.content {
+                        case .text: outgoingText = message.text
+                        case let .media(_, caption): outgoingText = caption
+                        default: outgoingText = ""
+                        }
+                        messageEntities = ayuApiTextAttributeEntities(attribute, transaction: transaction, accountPeerId: accountPeerId, peerId: message.id.peerId, text: outgoingText, associatedPeers: message.peers)
                     } else if let attribute = attribute as? OutgoingContentInfoMessageAttribute {
                         if attribute.flags.contains(.disableLinkPreviews) {
                             flags |= Int32(1 << 1)
@@ -2206,6 +2214,13 @@ public final class PendingMessageManager {
         }
     }
     
+    private func reportAcknowledgedCloudSend(_ id: MessageId) {
+        if id.namespace == Namespaces.Message.Cloud, id.peerId != self.accountPeerId,
+           [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(id.peerId.namespace) {
+            self.acknowledgedCloudSend()
+        }
+    }
+
     private func applySentMessage(postbox: Postbox, stateManager: AccountStateManager, message: Message, content: PendingMessageUploadedContentAndReuploadInfo, result: Api.Updates) -> Signal<Void, NoError> {
         stateManager.subtractPaidMessageStars(attributes: message.attributes)
         
@@ -2253,6 +2268,7 @@ public final class PendingMessageManager {
         return applyUpdateMessage(postbox: postbox, stateManager: stateManager, message: message, cacheReferenceKey: content.cacheReferenceKey, result: result, accountPeerId: self.accountPeerId, pendingMessageEvent: { [weak self] pendingMessageDelivered in
             queue.async {
                 if let strongSelf = self {
+                    strongSelf.reportAcknowledgedCloudSend(pendingMessageDelivered.id)
                     if let context = strongSelf.peerSummaryContexts[message.id.peerId] {
                         for subscriber in context.messageDeliveredSubscribers.copyItems() {
                             subscriber([pendingMessageDelivered])
@@ -2297,6 +2313,9 @@ public final class PendingMessageManager {
         return applyUpdateGroupMessages(postbox: postbox, stateManager: stateManager, messages: messages, result: result, pendingMessageEvents: { [weak self] pendingMessagesDelivered in
             queue.async {
                 if let strongSelf = self {
+                    if let delivered = pendingMessagesDelivered.first(where: { $0.id.namespace == Namespaces.Message.Cloud }) {
+                        strongSelf.reportAcknowledgedCloudSend(delivered.id)
+                    }
                     if let message = messages.first, let context = strongSelf.peerSummaryContexts[message.id.peerId], !pendingMessagesDelivered.isEmpty {
                         for subscriber in context.messageDeliveredSubscribers.copyItems() {
                             subscriber(pendingMessagesDelivered)

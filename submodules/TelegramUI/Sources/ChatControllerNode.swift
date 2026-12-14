@@ -7,6 +7,7 @@ import SwiftSignalKit
 import Display
 import SideColumnLayout
 import TelegramCore
+import SettingsUI
 import TelegramPresentationData
 import TelegramUIPreferences
 import TextFormat
@@ -1042,7 +1043,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
 
         var getMessageTransitionNode: (() -> ChatMessageTransitionNodeImpl?)?
-        self.historyNode = ChatHistoryListNodeImpl(context: context, updatedPresentationData: controller?.updatedPresentationData ?? (context.sharedContext.currentPresentationData.with({ $0 }), context.sharedContext.presentationData), chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, adMessagesContext: self.adMessagesContext, tag: tag.flatMap { .tag($0) }, source: source, subject: subject, controllerInteraction: controllerInteraction, selectedMessages: self.selectedMessagesPromise.get(), rotated: historyNodeRotated, forcesCoreListBackend: ChatControllerNode.historyForcesCoreListBackend(chatPresentationInterfaceState.mode), isChatPreview: isChatPreview, messageTransitionNode: {
+        self.historyNode = ChatHistoryListNodeImpl(context: context, updatedPresentationData: controller?.updatedPresentationData ?? (context.sharedContext.currentPresentationData.with({ $0 }), context.sharedContext.presentationData), chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, adMessagesContext: self.adMessagesContext, tag: tag.flatMap { .tag($0) }, source: source, subject: subject, controllerInteraction: controllerInteraction, selectedMessages: self.selectedMessagesPromise.get(), rotated: historyNodeRotated, forcesCoreListBackend: ChatControllerNode.historyForcesCoreListBackend(chatPresentationInterfaceState.mode), isChatPreview: isChatPreview, ayuChatState: controller?.presentationInterfaceStatePromise.get(), messageTransitionNode: {
             return getMessageTransitionNode?()
         })
 
@@ -1235,6 +1236,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             self.textInputPanelNode?.isAIEnabled = true
         }
         self.textInputPanelNode?.textInputAccessoryPanel = textInputAccessoryPanel
+        self.textInputPanelNode?.ayuDraftPlugin = ayuSelectedDraftPlugin
         self.textInputPanelNode?.textInputContextPanel = textInputContextPanel
         self.textInputPanelNode?.storedInputLanguage = chatPresentationInterfaceState.interfaceState.inputLanguage
         self.textInputPanelNode?.updateHeight = { [weak self] animated in
@@ -2045,7 +2047,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     theme: self.chatPresentationInterfaceState.theme,
                     strings: self.chatPresentationInterfaceState.strings,
                     info: TranslateHeaderPanelComponent.Info(
-                        isPremium: self.chatPresentationInterfaceState.isPremium,
+                        isPremium: self.chatPresentationInterfaceState.isPremium || translationState.onDeviceOnly,
                         isActive: translationState.isEnabled,
                         fromLang: translationState.fromLang,
                         toLang: translationState.toLang,
@@ -3703,6 +3705,16 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     inputHeight: layout.inputHeight ?? 0.0,
                     showEmptyResults: self.showListEmptyResults,
                     initialScrollingState: self.inlineSearchResultsScrollingState?.state,
+                    archiveHits: self.chatPresentationInterfaceState.search?.resultsState?.archiveHits ?? [],
+                    // A reaction tag can show the history directly, without
+                    // a text query. Its subscription still belongs to a topic.
+                    searchLocation: self.controller?.searchState?.location ?? peerId.map {
+                        .peer(peerId: $0, fromId: nil, tags: nil, reactions: nil, threadId: chatLocation.threadId, minDate: nil, maxDate: nil)
+                    },
+                    archiveSelected: { [weak self] id in
+                        guard let controller = self?.controller, let query = controller.presentationInterfaceState.search?.query else { return }
+                        controller.openAyuDeletedMessageArchive(peerId: id.peerId, initialQuery: query, focusId: id)
+                    },
                     messageSelected: { [weak self] message in
                         guard let self else {
                             return
@@ -3719,26 +3731,23 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                                 animated: true
                             )
                         } else if let historyFilter = self.chatPresentationInterfaceState.historyFilter, let reaction = ReactionsMessageAttribute.reactionFromMessageTag(tag: historyFilter.customTag), let peerId = self.chatLocation.peerId, historyFilter.isActive {
+                            let threadId = self.chatLocation.threadId
                             let _ = (self.context.engine.messages.searchMessages(
-                                location: .peer(peerId: peerId, fromId: nil, tags: nil, reactions: [reaction], threadId: self.chatLocation.threadId, minDate: nil, maxDate: nil),
+                                location: .peer(peerId: peerId, fromId: nil, tags: nil, reactions: [reaction], threadId: threadId, minDate: nil, maxDate: nil),
                                 query: "",
                                 state: nil,
                                 centerId: message.id
                             )
                             |> take(1)
                             |> deliverOnMainQueue).startStandalone(next: { [weak self] results, searchState in
-                                guard let self else {
+                                guard let self, self.chatLocation.peerId == peerId, self.chatLocation.threadId == threadId,
+                                      let currentFilter = self.chatPresentationInterfaceState.historyFilter, currentFilter.isActive,
+                                      currentFilter.customTag == historyFilter.customTag else {
                                     return
                                 }
                                 
-                                let messageIndices = results.messages.map({ $0.index }).sorted()
-                                var currentIndex = messageIndices.last
-                                for index in messageIndices {
-                                    if index.id >= message.id {
-                                        currentIndex = index
-                                        break
-                                    }
-                                }
+                                let page = ChatSearchResultsState(result: results, state: searchState, selectedId: message.id)
+                                guard page.currentId == message.id else { return }
                                 
                                 self.controller?.updateChatPresentationInterfaceState(animated: false, interactive: false, { state in
                                     guard var filter = state.historyFilter, let reaction = ReactionsMessageAttribute.reactionFromMessageTag(tag: filter.customTag) else {
@@ -3749,21 +3758,23 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                                         query: "",
                                         domain: .tag(reaction),
                                         domainSuggestionContext: .none,
-                                        resultsState: ChatSearchResultsState(
-                                            messageIndices: messageIndices,
-                                            currentId: currentIndex?.id,
-                                            state: searchState,
-                                            totalCount: results.totalCount,
-                                            completed: results.completed
-                                        )
+                                        resultsState: page
                                     ))
                                 })
                                 
+                                guard let controller = self.controller, let request = controller.searchState,
+                                      request.query.isEmpty, controller.presentationInterfaceState.search?.resultsState == page else { return }
+                                controller.searchResultsCount.set(page.totalCount)
+                                controller.searchResult.set(.single((results, searchState, request.location)))
+                                controller.updateItemNodesSearchTextHighlightStates()
+
                                 let _ = (self.historyNode.isReady
                                 |> filter { $0 }
                                 |> take(1)
                                 |> deliverOnMainQueue).startStandalone(next: { [weak self] _ in
-                                    guard let self else {
+                                    guard let self, self.chatLocation.peerId == peerId, self.chatLocation.threadId == threadId,
+                                          self.chatPresentationInterfaceState.search?.resultsState?.currentId == message.id,
+                                          self.chatPresentationInterfaceState.search?.domain == .tag(reaction) else {
                                         return
                                     }
                                     
@@ -3797,7 +3808,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                                 var state = state
                                 state = state.updatedDisplayHistoryFilterAsList(false)
                                 if let search = state.search, let resultsState = search.resultsState, let currentId = chatSearchResultsCurrentId(selecting: message.id, in: resultsState.messageIndices) {
-                                    state = state.updatedSearch(search.withUpdatedResultsState(ChatSearchResultsState(messageIndices: resultsState.messageIndices, currentId: currentId, state: resultsState.state, totalCount: resultsState.totalCount, completed: resultsState.completed)))
+                                    state = state.updatedSearch(search.withUpdatedResultsState(resultsState.withUpdatedCurrentId(currentId)))
                                 }
                                 if let channel = state.renderedPeer?.peer as? TelegramChannel, channel.isMonoForum, let linkedMonoforumId = channel.linkedMonoforumId, let mainChannel = self.chatPresentationInterfaceState.renderedPeer?.peers[linkedMonoforumId] as? TelegramChannel, mainChannel.hasPermission(.manageDirect) {
                                     state = state.updatedSearch(nil)
@@ -3890,8 +3901,15 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                             return nil
                         }
                         return controller.searchResult.get()
-                        |> map { result in
-                            return result?.0
+                        |> mapToSignal { value -> Signal<ChatInlineSearchResultsListComponent.SearchPage?, NoError> in
+                            guard let (result, _, location) = value else { return .single(nil) }
+                            return ayuChatSearchMatcher(context: context, location: location, chatLocation: chatLocation)
+                            |> mapToSignal { matcher in
+                                return ayuChatSearchHiddenIds(context: context, result: result, matcher: matcher)
+                            }
+                            |> map { ids -> ChatInlineSearchResultsListComponent.SearchPage? in
+                                return ChatInlineSearchResultsListComponent.SearchPage(result: result, hiddenIds: ids)
+                            }
                         }
                     },
                     getSavedPeers: { [weak self] query in
@@ -3930,52 +3948,42 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                         
                         return threadListSignal |> map(Optional.init)
                     },
-                    loadMoreSearchResults: { [weak self] in
-                        guard let self, let controller = self.controller else {
+                    loadMoreSearchResults: { [weak self, weak inlineSearchResults] in
+                        guard let self, let inlineSearchResults, self.inlineSearchResults === inlineSearchResults, let controller = self.controller else {
                             return
                         }
                         
                         if case let .customChatContents(contents) = self.chatPresentationInterfaceState.subject {
                             contents.loadMore()
                         } else {
-                            guard let currentSearchState = controller.searchState, let currentResultsState = controller.presentationInterfaceState.search?.resultsState else {
+                            guard let currentSearchState = controller.searchState, let currentResultsState = controller.presentationInterfaceState.search?.resultsState,
+                                  let cursor = currentResultsState.state, !currentResultsState.completed else {
                                 return
                             }
                             
                             self.loadMoreSearchResultsDisposable?.dispose()
-                            self.loadMoreSearchResultsDisposable = (self.context.engine.messages.searchMessages(location: currentSearchState.location, query: currentSearchState.query, state: currentResultsState.state)
+                            self.loadMoreSearchResultsDisposable = (self.context.engine.messages.searchMessages(location: currentSearchState.location, query: currentSearchState.query, state: cursor)
                             |> deliverOnMainQueue).startStrict(next: { [weak self] results, updatedState in
-                                guard let self, let controller = self.controller else {
+                                guard let self, let controller = self.controller,
+                                      controller.searchState?.query == currentSearchState.query,
+                                      controller.searchState?.location == currentSearchState.location,
+                                      controller.presentationInterfaceState.search?.resultsState?.state == cursor else {
                                     return
                                 }
                                 
-                                controller.searchResult.set(.single((results, updatedState, currentSearchState.location)))
-                                
-                                var navigateIndex: MessageIndex?
+                                // Paging a list must not move the chat behind
+                                // it or replace a selection while it closes.
                                 controller.updateChatPresentationInterfaceState(animated: true, interactive: true, { current in
                                     if let data = current.search {
-                                        let messageIndices = results.messages.map({ $0.index }).sorted()
-                                        var currentIndex = messageIndices.last
-                                        if let previousResultId = data.resultsState?.currentId {
-                                            for index in messageIndices {
-                                                if index.id >= previousResultId {
-                                                    currentIndex = index
-                                                    break
-                                                }
-                                            }
-                                        }
-                                        navigateIndex = currentIndex
-                                        return current.updatedSearch(data.withUpdatedResultsState(ChatSearchResultsState(messageIndices: messageIndices, currentId: currentIndex?.id, state: updatedState, totalCount: results.totalCount, completed: results.completed)))
+                                        let page = ChatSearchResultsState(result: results, state: updatedState, selectedId: data.resultsState?.currentId, archiveHits: controller.ayuArchiveSearchHits)
+                                        return current.updatedSearch(data.withUpdatedResultsState(page))
                                     } else {
                                         return current
                                     }
                                 })
-                                if let navigateIndex = navigateIndex {
-                                    switch controller.chatLocation {
-                                    case .peer, .replyThread, .customChatContents:
-                                        controller.navigateToMessage(from: nil, to: .index(navigateIndex), forceInCurrentChat: true)
-                                    }
-                                }
+                                controller.searchResultsCount.set(results.totalCount)
+                                controller.searchResult.set(.single((results, updatedState, currentSearchState.location)))
+                                controller.searchResultsController = nil
                                 controller.updateItemNodesSearchTextHighlightStates()
                             })
                         }
@@ -4041,6 +4049,8 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         } else {
             if let inlineSearchResults = self.inlineSearchResults {
                 self.inlineSearchResults = nil
+                self.loadMoreSearchResultsDisposable?.dispose()
+                self.loadMoreSearchResultsDisposable = nil
                 if let inlineSearchResultsView = inlineSearchResults.view as? ChatInlineSearchResultsListComponent.View {
                     
                     if let search = self.chatPresentationInterfaceState.search, let scrollingState = inlineSearchResultsView.scrollingState() {
@@ -4343,7 +4353,47 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     if !self.chatPresentationInterfaceState.hasSearchTags {
                         activate = true
                     }
-                    self.searchNavigationNode = ChatSearchNavigationContentNode(context: self.context, theme: self.chatPresentationInterfaceState.theme, strings: self.chatPresentationInterfaceState.strings, chatLocation: self.chatPresentationInterfaceState.chatLocation, interaction: interfaceInteraction, presentationInterfaceState: self.chatPresentationInterfaceState)
+                    let updateMediaFilter: ((EngineMessage.Tags?) -> Void)?
+                    let searchDeletedArchive: (() -> Void)?
+                    if let peerId = self.chatPresentationInterfaceState.chatLocation.ayuFilterPeerId,
+                       peerId != self.context.account.peerId,
+                       [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(peerId.namespace),
+                       !self.chatPresentationInterfaceState.hasSearchTags,
+                       case .standard(.default) = self.chatPresentationInterfaceState.mode {
+                        updateMediaFilter = { [weak self] tags in
+                            guard let controller = self?.controller, let search = controller.presentationInterfaceState.search, search.mediaFilter != tags else {
+                                return
+                            }
+                            controller.updateChatPresentationInterfaceState(animated: true, interactive: true, { state in
+                                return state.updatedSearch(search.withUpdatedMediaFilter(tags))
+                            })
+                        }
+                        if self.chatPresentationInterfaceState.chatLocation.threadId == nil {
+                            searchDeletedArchive = { [weak self] in
+                                guard let controller = self?.controller, let search = controller.presentationInterfaceState.search,
+                                      case .everything = search.domain, search.mediaFilter == nil,
+                                      controller.presentationInterfaceState.historyFilter == nil else {
+                                    return
+                                }
+                                controller.openAyuDeletedMessageArchive(peerId: peerId, initialQuery: search.query)
+                            }
+                        } else {
+                            searchDeletedArchive = nil
+                        }
+                    } else {
+                        updateMediaFilter = nil
+                        searchDeletedArchive = nil
+                    }
+                    self.searchNavigationNode = ChatSearchNavigationContentNode(
+                        context: self.context,
+                        theme: self.chatPresentationInterfaceState.theme,
+                        strings: self.chatPresentationInterfaceState.strings,
+                        chatLocation: self.chatPresentationInterfaceState.chatLocation,
+                        interaction: interfaceInteraction,
+                        presentationInterfaceState: self.chatPresentationInterfaceState,
+                        updateMediaFilter: updateMediaFilter,
+                        searchDeletedArchive: searchDeletedArchive
+                    )
                 }
                 if let navigationBar = self.navigationBar {
                     navigationBar.setContentNode(self.searchNavigationNode, animated: transitionIsAnimated)
@@ -5543,7 +5593,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
     }
 
-    func sendCurrentMessage(silentPosting: Bool? = nil, scheduleTime: Int32? = nil, repeatPeriod: Int32? = nil, postpone: Bool = false, messageEffect: ChatSendMessageEffect? = nil, sendWithoutFormatting: Bool = false, completion: @escaping () -> Void = {}) {
+    func sendCurrentMessage(silentPosting: Bool? = nil, scheduleTime: Int32? = nil, repeatPeriod: Int32? = nil, postpone: Bool = false, messageEffect: ChatSendMessageEffect? = nil, sendWithoutFormatting: Bool = false, forceSound: Bool = false, completion: @escaping () -> Void = {}) {
         guard let textInputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode else {
             return
         }
@@ -5598,7 +5648,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     }
                     actions.append(contentsOf: [
                         TextAlertAction(type: .genericAction, title: strings.RichText_SendWithoutFormatting, action: { [weak self] in
-                            self?.sendCurrentMessage(silentPosting: silentPosting, scheduleTime: scheduleTime, repeatPeriod: repeatPeriod, postpone: postpone, messageEffect: messageEffect, sendWithoutFormatting: true, completion: completion)
+                            self?.sendCurrentMessage(silentPosting: silentPosting, scheduleTime: scheduleTime, repeatPeriod: repeatPeriod, postpone: postpone, messageEffect: messageEffect, sendWithoutFormatting: true, forceSound: forceSound, completion: completion)
                         }),
                         TextAlertAction(type: .genericAction, title: strings.Common_Cancel, action: {})
                     ])
@@ -5613,7 +5663,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     guard let self else {
                         return false
                     }
-                    if self.context.isPremium {
+                    if self.context.isPremium || self.context.ayuLocalEmojiEnabled(in: self.chatPresentationInterfaceState.chatLocation.peerId) {
                         return true
                     }
                     guard let file else {
@@ -5666,7 +5716,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                             }
                         }
                         
-                        if file.isPremiumEmoji && !self.chatPresentationInterfaceState.isPremium && self.chatPresentationInterfaceState.chatLocation.peerId != self.context.account.peerId && !isPeerSpecific {
+                        if file.isPremiumEmoji && !self.chatPresentationInterfaceState.isPremium && !self.context.ayuLocalEmojiEnabled(in: self.chatPresentationInterfaceState.chatLocation.peerId) && self.chatPresentationInterfaceState.chatLocation.peerId != self.context.account.peerId && !isPeerSpecific {
                             if firstLockedPremiumEmoji == nil {
                                 firstLockedPremiumEmoji = file
                             }
@@ -5985,6 +6035,14 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     completion()
 
                     let textInputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode
+                    if forceSound {
+                        // An explicit notification choice takes precedence over the account default.
+                        messages = messages.map { message in
+                            return message.withUpdatedAttributes { attributes in
+                                return attributes.filter { !($0 is NotificationInfoMessageAttribute) } + [NotificationInfoMessageAttribute(flags: [])]
+                            }
+                        }
+                    }
                     let isAccepted = self.sendMessages(messages, silentPosting, scheduleTime, repeatPeriod, messages.count > 1, postpone)
                     // Dictation tells a send that went (the field empties on the history's next update) from one the chat
                     // refused (the text stays) by this.
@@ -6482,6 +6540,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             rotated: self.controllerInteraction.chatIsRotated,
             forcesCoreListBackend: ChatControllerNode.historyForcesCoreListBackend(self.chatPresentationInterfaceState.mode),
             isChatPreview: false,
+            ayuChatState: self.controller?.presentationInterfaceStatePromise.get(),
             messageTransitionNode: {
                 return nil
             }

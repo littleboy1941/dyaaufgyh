@@ -75,9 +75,98 @@ public struct SearchMessagesResult: Equatable {
 public struct SearchMessagesState: Equatable {
     fileprivate let main: SearchMessagesPeerState
     fileprivate let additional: SearchMessagesPeerState?
+    fileprivate let scope: SearchMessagesScope
 }
 
-private func mergedState(transaction: Transaction, seedConfiguration: SeedConfiguration, accountPeerId: PeerId, state: SearchMessagesPeerState?, result: Api.messages.Messages?) -> SearchMessagesPeerState? {
+// Each cursor contains all previously rendered messages. Never seed a new
+// query, topic, account or media filter with an unrelated page.
+enum SearchMessagesScope: Equatable {
+    case messages(owner: PeerId, location: SearchMessagesLocation, query: String)
+    case hashtag(owner: PeerId, hashtag: String)
+    case localSaved
+}
+
+extension SearchMessagesLocation {
+    // getMessagesWithCustomTag can only evaluate a single tag. A text query
+    // or multiple tags need the regular search path with all conditions.
+    func singleSavedTag(owner: PeerId, query: String) -> MessageReaction.Reaction? {
+        guard query.isEmpty, case let .peer(peerId, nil, nil, reactions, _, minDate, maxDate) = self,
+              peerId == owner, let reactions, reactions.count == 1,
+              (minDate ?? 0) == 0, (maxDate ?? 0) == 0 else { return nil }
+        return reactions.first
+    }
+}
+
+// A selected author that cannot be resolved must never turn into "anyone",
+// including when requesting a page from the pre-migration group.
+struct SearchMessagesAuthor {
+    let inputPeer: Api.InputPeer?
+
+    init?(fromId: PeerId?, peer: Peer?) {
+        guard let fromId else {
+            self.inputPeer = nil
+            return
+        }
+        guard let peer, peer.id == fromId, let inputPeer = apiInputPeer(peer) else { return nil }
+        self.inputPeer = inputPeer
+    }
+}
+
+// Count and row requests must describe the same search. Saved dialogs and
+// channel direct messages use a peer id, whereas ordinary topics use topMsgId.
+struct SearchMessagesPeerRequest {
+    let peer: Api.InputPeer
+    let from: Api.InputPeer?
+    let savedPeer: Api.InputPeer?
+    let topMsgId: Int32?
+    let reactions: [Api.Reaction]?
+    let filter: Api.MessagesFilter
+    let flags: Int32
+
+    init?(location: SearchMessagesLocation, owner: PeerId, getPeer: (PeerId) -> Peer?) {
+        guard case let .peer(peerId, fromId, tags, reactions, threadId, _, _) = location,
+              let peer = getPeer(peerId), peer.id == peerId, let input = apiInputPeer(peer),
+              let author = SearchMessagesAuthor(fromId: fromId, peer: fromId.flatMap(getPeer)) else { return nil }
+        self.peer = input
+        self.from = author.inputPeer
+        self.filter = tags.flatMap(messageFilterForTagMask) ?? .inputMessagesFilterEmpty
+        self.reactions = reactions?.map { $0.apiReaction }
+        var flags: Int32 = author.inputPeer == nil ? 0 : (1 << 0)
+        if let threadId {
+            if peerId == owner || peer.isMonoForum {
+                let id = PeerId(threadId)
+                guard let subPeer = getPeer(id), subPeer.id == id, let savedPeer = apiInputPeer(subPeer) else { return nil }
+                self.savedPeer = savedPeer
+                self.topMsgId = nil
+                flags |= 1 << 2
+            } else {
+                guard let topMsgId = Int32(exactly: threadId) else { return nil }
+                self.topMsgId = topMsgId
+                self.savedPeer = nil
+                flags |= 1 << 1
+            }
+        } else {
+            self.topMsgId = nil
+            self.savedPeer = nil
+        }
+        if reactions != nil { flags |= 1 << 3 }
+        self.flags = flags
+    }
+
+    // A group before migration never contained the new channel's topics.
+    var includesMigratedGroup: Bool {
+        return self.topMsgId == nil && self.savedPeer == nil
+    }
+}
+
+func renderedSearchMessage(message: StoreMessage, peers: [PeerId: Peer], fromId: PeerId?, associatedThreadInfo: Message.AssociatedThreadInfo? = nil) -> Message? {
+    guard fromId == nil || message.authorId == fromId else { return nil }
+    // Search displays individual rows, but filters need the original album
+    // key to match cached siblings and results split across network pages.
+    return locallyRenderedMessage(message: message, peers: peers, associatedThreadInfo: associatedThreadInfo, preserveGroupingKey: true)
+}
+
+private func mergedState(transaction: Transaction, seedConfiguration: SeedConfiguration, accountPeerId: PeerId, state: SearchMessagesPeerState?, result: Api.messages.Messages?, fromId: PeerId? = nil) -> SearchMessagesPeerState? {
     guard let result = result else {
         return state
     }
@@ -150,7 +239,7 @@ private func mergedState(transaction: Transaction, seedConfiguration: SeedConfig
             if let threadId = message.threadId, let threadInfo = transaction.getMessageHistoryThreadInfo(peerId: message.id.peerId, threadId: threadId) {
                 associatedThreadInfo = seedConfiguration.decodeMessageThreadInfo(threadInfo.data)
             }
-            if let renderedMessage = locallyRenderedMessage(message: message, peers: peers, associatedThreadInfo: associatedThreadInfo) {
+            if let renderedMessage = renderedSearchMessage(message: message, peers: peers, fromId: fromId, associatedThreadInfo: associatedThreadInfo) {
                 let peerId = renderedMessage.id.peerId
                 renderedMessages.append(renderedMessage)
                 peerIdsSet.insert(peerId)
@@ -239,50 +328,39 @@ private func mergedResult(_ state: SearchMessagesState) -> SearchMessagesResult 
     return SearchMessagesResult(messages: messages, readStates: readStates, threadInfo: threadInfo, totalCount: state.main.totalCount + (state.additional?.totalCount ?? 0), completed: state.main.completed && (state.additional?.completed ?? true))
 }
 
+// Resolve local Saved Messages queries before either the count or the results
+// can reach a network request. An empty local result is final, not a fallback.
+private func withSavedReactionSearch<T>(account: Account, location: SearchMessagesLocation, query: String, result: @escaping ([Message]) -> T, standard: @escaping () -> Signal<T, NoError>) -> Signal<T, NoError> {
+    guard case let .peer(peerId, fromId, tags, reactions, threadId, minDate, maxDate) = location,
+          peerId == account.peerId, let reactions, !reactions.isEmpty else { return standard() }
+    return account.postbox.transaction { transaction -> [Message]? in
+        let settings = transaction.getPreferencesEntry(key: PreferencesKeys.ayuSettings)?.get(AyuSettings.self)
+        guard let local = settings?.ayuSavedReactions(for: peerId, isPremium: (transaction.getPeer(peerId) as? TelegramUser)?.isPremium) else { return nil }
+        return local.search(reactions: reactions, threadId: threadId, query: query, fromId: fromId, tags: tags,
+            minDate: minDate, maxDate: maxDate, load: { transaction.getMessage($0) })
+    }
+    |> mapToSignal { messages -> Signal<T, NoError> in
+        guard let messages else { return standard() }
+        return .single(result(messages))
+    }
+}
+
 func _internal_getSearchMessageCount(account: Account, location: SearchMessagesLocation, query: String) -> Signal<Int?, NoError> {
-    guard case let .peer(peerId, fromId, _, _, threadId, _, _) = location else {
-        return .single(nil)
+    return withSavedReactionSearch(account: account, location: location, query: query, result: { messages in
+        return Optional(messages.count)
+    }, standard: {
+        return standardSearchMessageCount(account: account, location: location, query: query)
+    })
+}
+
+private func standardSearchMessageCount(account: Account, location: SearchMessagesLocation, query: String) -> Signal<Int?, NoError> {
+    guard case let .peer(_, _, _, _, _, minDate, maxDate) = location else { return .single(nil) }
+    return account.postbox.transaction { transaction in
+        return SearchMessagesPeerRequest(location: location, owner: account.peerId, getPeer: transaction.getPeer)
     }
-    return account.postbox.transaction { transaction -> (Api.InputPeer?, Api.InputPeer?, Api.InputPeer?) in
-        var chatPeer = transaction.getPeer(peerId)
-        var fromPeer: Api.InputPeer?
-        var savedPeer: Api.InputPeer?
-        if let fromId {
-            if let value = transaction.getPeer(fromId).flatMap(apiInputPeer) {
-                fromPeer = value
-            } else {
-                chatPeer = nil
-            }
-        }
-        
-        if let threadId, let channel = chatPeer as? TelegramChannel, channel.isMonoForum {
-            savedPeer = transaction.getPeer(PeerId(threadId)).flatMap(apiInputPeer)
-        }
-        
-        return (chatPeer.flatMap(apiInputPeer), fromPeer, savedPeer)
-    }
-    |> mapToSignal { inputPeer, fromPeer, savedPeer -> Signal<Int?, NoError> in
-        guard let inputPeer else {
-            return .single(nil)
-        }
-        
-        var flags: Int32 = 0
-        
-        if let _ = fromPeer {
-            flags |= (1 << 0)
-        }
-        
-        var topMsgId: Int32?
-        var savedPeerId: Api.InputPeer?
-        if let savedPeer {
-            flags |= (1 << 2)
-            savedPeerId = savedPeer
-        } else if let threadId {
-            flags |= (1 << 1)
-            topMsgId = Int32(clamping: threadId)
-        }
-        
-        return account.network.request(Api.functions.messages.search(flags: flags, peer: inputPeer, q: query, fromId: fromPeer, savedPeerId: savedPeerId, savedReaction: nil, topMsgId: topMsgId, filter: .inputMessagesFilterEmpty, minDate: 0, maxDate: 0, offsetId: 0, addOffset: 0, limit: 1, maxId: 0, minId: 0, hash: 0))
+    |> mapToSignal { request -> Signal<Int?, NoError> in
+        guard let request else { return .single(nil) }
+        return account.network.request(Api.functions.messages.search(flags: request.flags, peer: request.peer, q: query, fromId: request.from, savedPeerId: request.savedPeer, savedReaction: request.reactions, topMsgId: request.topMsgId, filter: request.filter, minDate: minDate ?? 0, maxDate: maxDate ?? 0, offsetId: 0, addOffset: 0, limit: 1, maxId: 0, minId: 0, hash: 0))
         |> map { result -> Int? in
             switch result {
             case let .channelMessages(channelMessagesData):
@@ -305,10 +383,84 @@ func _internal_getSearchMessageCount(account: Account, location: SearchMessagesL
     }
 }
 
+private func savedReactionPage(messages: [Message]) -> (SearchMessagesResult, SearchMessagesState) {
+    let count = Int32(clamping: messages.count)
+    let page = SearchMessagesPeerState(messages: messages, readStates: [:], threadInfo: [:], totalCount: count, completed: true, nextRate: nil)
+    let result = SearchMessagesResult(messages: messages, readStates: [:], threadInfo: [:], totalCount: count, completed: true)
+    return (result, SearchMessagesState(main: page, additional: nil, scope: .localSaved))
+}
+
+public extension TelegramEngine {
+    // ChatController replaces the subscription when tags change. Observe the
+    // tagged messages too, so an edit or deletion updates an open result list.
+    func ayuObserveSavedReaction(_ local: AyuSavedReactions, reaction: MessageReaction.Reaction, threadId: Int64?, query: String) -> Signal<(SearchMessagesResult, SearchMessagesState), NoError> {
+        let owner = self.account.peerId
+        guard local.owner == owner else { return .single(savedReactionPage(messages: [])) }
+        let ids = local.messageIds(matching: reaction)
+        guard !ids.isEmpty else { return .single(savedReactionPage(messages: [])) }
+        let key = PostboxViewKey.messages(ids)
+        let preferences = PostboxViewKey.preferences(keys: [PreferencesKeys.ayuSettings])
+        let user = PostboxViewKey.basicPeer(owner)
+        return self.account.postbox.combinedView(keys: [key, preferences, user])
+        |> map { view -> (SearchMessagesResult, SearchMessagesState) in
+            guard let settings = (view.views[preferences] as? PreferencesView)?.values[PreferencesKeys.ayuSettings]?.get(AyuSettings.self),
+                  let peer = (view.views[user] as? BasicPeerView)?.peer as? TelegramUser,
+                  settings.ayuSavedReactions(for: owner, isPremium: peer.isPremium) == local,
+                  let messages = (view.views[key] as? MessagesView)?.messages else {
+                return savedReactionPage(messages: [])
+            }
+            let hits = local.search(reactions: [reaction], threadId: threadId, query: query, load: { messages[$0] })
+            return savedReactionPage(messages: hits)
+        }
+        |> distinctUntilChanged(isEqual: { $0.0 == $1.0 })
+    }
+}
+
 func _internal_searchMessages(account: Account, location: SearchMessagesLocation, query: String, state: SearchMessagesState?, centerId: MessageId?, limit: Int32 = 100) -> Signal<(SearchMessagesResult, SearchMessagesState), NoError> {
-    if case let .peer(peerId, fromId, tags, reactions, threadId, minDate, maxDate) = location, fromId == nil, tags == nil, peerId == account.peerId, let reactions, let reaction = reactions.first, (minDate == nil || minDate == 0), (maxDate == nil || maxDate == 0) {
+    return withSavedReactionSearch(account: account, location: location, query: query, result: savedReactionPage, standard: {
+        return standardSearchMessages(account: account, location: location, query: query, state: state, centerId: centerId, limit: limit)
+    })
+}
+
+// A tap in the scrollable Saved Messages tag history can be much older than
+// the newest 500 hits. Keep the selected row and its neighbours in the page
+// used by the chat arrows, checking membership in the same tag and topic.
+func savedTagSearchPage(transaction: Transaction, peerId: PeerId, threadId: Int64?, reaction: MessageReaction.Reaction, centerId: MessageId?, limit: Int = 500) -> [Message] {
+    guard limit > 0 else { return [] }
+    let namespace = Namespaces.Message.Cloud
+    let upper = MessageIndex.upperBound(peerId: peerId, namespace: namespace)
+    let lower = MessageIndex.lowerBound(peerId: peerId, namespace: namespace)
+    let tag = ReactionsMessageAttribute.messageTag(reaction: reaction)
+    func fetch(_ start: MessageIndex, _ end: MessageIndex, includeStart: Bool, count: Int) -> [Message] {
+        guard count > 0 else { return [] }
+        return transaction.getMessagesWithCustomTag(peerId: peerId, namespace: namespace, threadId: threadId, customTag: tag, from: start, includeFrom: includeStart, to: end, limit: count)
+    }
+    guard let centerId else { return fetch(upper, lower, includeStart: false, count: limit) }
+    guard centerId.peerId == peerId, centerId.namespace == namespace,
+          let center = transaction.getMessage(centerId)?.index else { return [] }
+    let olderLimit = limit - limit / 2
+    var older = fetch(center, lower, includeStart: true, count: olderLimit)
+    guard older.first?.id == centerId else { return [] }
+    let newer = fetch(center, upper, includeStart: false, count: limit - older.count)
+    let remaining = limit - older.count - newer.count
+    if remaining > 0, older.count == olderLimit, let last = older.last {
+        older.append(contentsOf: fetch(last.index, lower, includeStart: false, count: remaining))
+    }
+    return Array(newer.reversed()) + older
+}
+
+private func standardSearchMessages(account: Account, location: SearchMessagesLocation, query: String, state: SearchMessagesState?, centerId: MessageId?, limit: Int32) -> Signal<(SearchMessagesResult, SearchMessagesState), NoError> {
+    let requiredAuthor: PeerId?
+    if case let .peer(_, fromId, _, _, _, _, _) = location {
+        requiredAuthor = fromId
+    } else {
+        requiredAuthor = nil
+    }
+    let scope = SearchMessagesScope.messages(owner: account.peerId, location: location, query: query)
+    let state = state?.scope == scope ? state : nil
+    if let reaction = location.singleSavedTag(owner: account.peerId, query: query), case let .peer(peerId, _, _, _, threadId, _, _) = location {
         return account.postbox.transaction { transaction -> (SearchMessagesResult, SearchMessagesState) in
-            let messages = transaction.getMessagesWithCustomTag(peerId: peerId, namespace: Namespaces.Message.Cloud, threadId: threadId, customTag: ReactionsMessageAttribute.messageTag(reaction: reaction), from: MessageIndex.upperBound(peerId: peerId, namespace: Namespaces.Message.Cloud), includeFrom: false, to: MessageIndex.lowerBound(peerId: peerId, namespace: Namespaces.Message.Cloud), limit: 500)
+            let messages = savedTagSearchPage(transaction: transaction, peerId: peerId, threadId: threadId, reaction: reaction, centerId: centerId)
             
             return (
                 SearchMessagesResult(
@@ -327,7 +479,7 @@ func _internal_searchMessages(account: Account, location: SearchMessagesLocation
                         completed: true,
                         nextRate: nil
                     ),
-                    additional: nil
+                    additional: nil, scope: scope
                 )
             )
         }
@@ -343,7 +495,10 @@ func _internal_searchMessages(account: Account, location: SearchMessagesLocation
                     if let readState = transaction.getCombinedPeerReadState(peerId) {
                         readStates[peerId] = readState
                     }
-                    let result = transaction.searchMessages(peerId: peerId, query: query, tags: tags)
+                    var result = transaction.searchMessages(peerId: peerId, query: query, tags: tags)
+                    if let fromId {
+                        result.removeAll { $0.author?.id != fromId }
+                    }
                     
                     for message in result {
                         for attribute in message.attributes {
@@ -359,112 +514,44 @@ func _internal_searchMessages(account: Account, location: SearchMessagesLocation
                         }
                     }
                     
-                    return (SearchMessagesResult(messages: result, readStates: readStates, threadInfo: threadInfo, totalCount: Int32(result.count), completed: true), SearchMessagesState(main: SearchMessagesPeerState(messages: [], readStates: [:], threadInfo: [:], totalCount: 0, completed: true, nextRate: nil), additional: nil))
+                    return (SearchMessagesResult(messages: result, readStates: readStates, threadInfo: threadInfo, totalCount: Int32(result.count), completed: true), SearchMessagesState(main: SearchMessagesPeerState(messages: [], readStates: [:], threadInfo: [:], totalCount: 0, completed: true, nextRate: nil), additional: nil, scope: scope))
                 }
             }
             
-            let filter: Api.MessagesFilter = tags.flatMap { messageFilterForTagMask($0) } ?? .inputMessagesFilterEmpty
-            remoteSearchResult = account.postbox.transaction { transaction -> (peer: Peer, additionalPeer: Peer?, from: Peer?, subPeer: Peer?)? in
-                guard let peer = transaction.getPeer(peerId) else {
-                    return nil
+            remoteSearchResult = account.postbox.transaction { transaction -> (request: SearchMessagesPeerRequest, migratedPeer: Api.InputPeer?)? in
+                guard let request = SearchMessagesPeerRequest(location: location, owner: account.peerId, getPeer: transaction.getPeer) else { return nil }
+                var migratedPeer: Api.InputPeer?
+                if request.includesMigratedGroup, peerId.namespace == Namespaces.Peer.CloudChannel,
+                   let cachedData = transaction.getPeerCachedData(peerId: peerId) as? CachedChannelData,
+                   let reference = cachedData.migrationReference {
+                    migratedPeer = transaction.getPeer(reference.maxMessageId.peerId).flatMap(apiInputPeer)
                 }
-                var additionalPeer: Peer?
-                if let _ = peer as? TelegramChannel, let cachedData = transaction.getPeerCachedData(peerId: peerId) as? CachedChannelData, let migrationReference = cachedData.migrationReference {
-                    additionalPeer = transaction.getPeer(migrationReference.maxMessageId.peerId)
-                }
-                var subPeer: Peer?
-                if peerId == account.peerId || peer.isMonoForum, let threadId {
-                    subPeer = transaction.getPeer(PeerId(threadId))
-                }
-                
-                return (peer: peer, additionalPeer: additionalPeer, from: fromId.flatMap(transaction.getPeer), subPeer: subPeer)
+                return (request, migratedPeer)
             }
             |> mapToSignal { values -> Signal<(Api.messages.Messages?, Api.messages.Messages?), NoError> in
-                guard let values = values else {
-                    return .single((nil, nil))
-                }
-                let peer = values.peer
-                guard let inputPeer = apiInputPeer(peer) else {
-                    return .single((nil, nil))
-                }
-                var fromInputPeer: Api.InputPeer? = nil
-                var flags: Int32 = 0
-                if let from = values.from {
-                    fromInputPeer = apiInputPeer(from)
-                    if let _ = fromInputPeer {
-                        flags |= (1 << 0)
-                    }
-                }
-                var inputSavedPeer: Api.InputPeer? = nil
-                if let subPeer = values.subPeer {
-                    if let inputPeer = apiInputPeer(subPeer) {
-                        inputSavedPeer = inputPeer
-                        flags |= (1 << 2)
-                    }
-                }
-                var topMsgId: Int32?
-                if peerId == account.peerId || inputSavedPeer != nil {
-                } else if let threadId = threadId {
-                    flags |= (1 << 1)
-                    topMsgId = Int32(clamping: threadId)
-                }
-                
-                let peerMessages: Signal<Api.messages.Messages?, NoError>
-                if let completed = state?.main.completed, completed {
-                    peerMessages = .single(nil)
-                } else {
-                    let lowerBound = state?.main.messages.last.flatMap({ $0.index })
+                guard let (request, migratedPeer) = values else { return .single((nil, nil)) }
+
+                func page(_ input: Api.InputPeer, previous: SearchMessagesPeerState?, history: Bool) -> Signal<Api.messages.Messages?, NoError> {
+                    guard previous?.completed != true else { return .single(nil) }
+                    let offset = previous?.messages.last?.id.id ?? 0
                     let signal: Signal<Api.messages.Messages, MTRpcError>
-                    if peer.id.namespace == Namespaces.Peer.CloudChannel && query.isEmpty && fromId == nil && tags == nil && minDate == nil && maxDate == nil && threadId == nil {
-                        signal = account.network.request(Api.functions.messages.getHistory(peer: inputPeer, offsetId: lowerBound?.id.id ?? 0, offsetDate: 0, addOffset: 0, limit: limit, maxId: Int32.max - 1, minId: 0, hash: 0))
+                    if history {
+                        signal = account.network.request(Api.functions.messages.getHistory(peer: input, offsetId: offset, offsetDate: 0, addOffset: 0, limit: limit, maxId: Int32.max - 1, minId: 0, hash: 0))
                     } else {
-                        var savedReactions: [Api.Reaction]?
-                        if let reactions = reactions {
-                            savedReactions = reactions.map {
-                                $0.apiReaction
-                            }
-                        }
-                        
-                        if savedReactions != nil {
-                            flags |= 1 << 3
-                        }
-                        
-                        signal = account.network.request(Api.functions.messages.search(flags: flags, peer: inputPeer, q: query, fromId: fromInputPeer, savedPeerId: inputSavedPeer, savedReaction: savedReactions, topMsgId: topMsgId, filter: filter, minDate: minDate ?? 0, maxDate: maxDate ?? (Int32.max - 1), offsetId: lowerBound?.id.id ?? 0, addOffset: 0, limit: limit, maxId: Int32.max - 1, minId: 0, hash: 0))
+                        signal = account.network.request(Api.functions.messages.search(flags: request.flags, peer: input, q: query, fromId: request.from, savedPeerId: request.savedPeer, savedReaction: request.reactions, topMsgId: request.topMsgId, filter: request.filter, minDate: minDate ?? 0, maxDate: maxDate ?? (Int32.max - 1), offsetId: offset, addOffset: 0, limit: limit, maxId: Int32.max - 1, minId: 0, hash: 0))
                     }
-                    peerMessages = signal
+                    return signal
                     |> map(Optional.init)
                     |> `catch` { _ -> Signal<Api.messages.Messages?, NoError> in
                         return .single(nil)
                     }
                 }
+
+                let history = peerId.namespace == Namespaces.Peer.CloudChannel && query.isEmpty && fromId == nil && tags == nil && reactions == nil && minDate == nil && maxDate == nil && threadId == nil
+                let peerMessages = page(request.peer, previous: state?.main, history: history)
                 let additionalPeerMessages: Signal<Api.messages.Messages?, NoError>
-                if let inputPeer = values.additionalPeer.flatMap(apiInputPeer) {
-                    let mainCompleted = state?.main.completed ?? false
-                    let hasAdditional = state?.additional != nil
-                    if let completed = state?.additional?.completed, completed {
-                        additionalPeerMessages = .single(nil)
-                    } else if mainCompleted || !hasAdditional {
-                        let lowerBound = state?.additional?.messages.last.flatMap({ $0.index })
-                        
-                        var savedReactions: [Api.Reaction]?
-                        if let reactions = reactions {
-                            savedReactions = reactions.map {
-                                $0.apiReaction
-                            }
-                        }
-                        
-                        if savedReactions != nil {
-                            flags |= 1 << 3
-                        }
-                        
-                        additionalPeerMessages = account.network.request(Api.functions.messages.search(flags: flags, peer: inputPeer, q: query, fromId: fromInputPeer, savedPeerId: inputSavedPeer, savedReaction: savedReactions, topMsgId: topMsgId, filter: filter, minDate: minDate ?? 0, maxDate: maxDate ?? (Int32.max - 1), offsetId: lowerBound?.id.id ?? 0, addOffset: 0, limit: limit, maxId: Int32.max - 1, minId: 0, hash: 0))
-                        |> map(Optional.init)
-                        |> `catch` { _ -> Signal<Api.messages.Messages?, NoError> in
-                            return .single(nil)
-                        }
-                    } else {
-                        additionalPeerMessages = .single(nil)
-                    }
+                if let migratedPeer, state?.main.completed == true || state?.additional == nil {
+                    additionalPeerMessages = page(migratedPeer, previous: state?.additional, history: false)
                 } else {
                     additionalPeerMessages = .single(nil)
                 }
@@ -571,7 +658,7 @@ func _internal_searchMessages(account: Account, location: SearchMessagesLocation
     return remoteSearchResult
     |> mapToSignal { result, additionalResult -> Signal<(SearchMessagesResult, SearchMessagesState), NoError> in
         return account.postbox.transaction { transaction -> (SearchMessagesResult, SearchMessagesState) in
-            var additional: SearchMessagesPeerState? = mergedState(transaction: transaction, seedConfiguration: account.postbox.seedConfiguration, accountPeerId: account.peerId, state: state?.additional, result: additionalResult)
+            var additional: SearchMessagesPeerState? = mergedState(transaction: transaction, seedConfiguration: account.postbox.seedConfiguration, accountPeerId: account.peerId, state: state?.additional, result: additionalResult, fromId: requiredAuthor)
             
             if state?.additional == nil {
                 switch location {
@@ -643,13 +730,15 @@ func _internal_searchMessages(account: Account, location: SearchMessagesLocation
                 }
             }
             
-            let updatedState = SearchMessagesState(main: mergedState(transaction: transaction, seedConfiguration: account.postbox.seedConfiguration, accountPeerId: account.peerId, state: state?.main, result: result) ?? SearchMessagesPeerState(messages: [], readStates: [:], threadInfo: [:], totalCount: 0, completed: true, nextRate: nil), additional: additional)
+            let updatedState = SearchMessagesState(main: mergedState(transaction: transaction, seedConfiguration: account.postbox.seedConfiguration, accountPeerId: account.peerId, state: state?.main, result: result, fromId: requiredAuthor) ?? SearchMessagesPeerState(messages: [], readStates: [:], threadInfo: [:], totalCount: 0, completed: true, nextRate: nil), additional: additional, scope: scope)
             return (mergedResult(updatedState), updatedState)
         }
     }
 }
 
 func _internal_searchHashtagPosts(account: Account, hashtag: String, state: SearchMessagesState?, limit: Int32 = 100) -> Signal<(SearchMessagesResult, SearchMessagesState), NoError> {
+    let scope = SearchMessagesScope.hashtag(owner: account.peerId, hashtag: hashtag)
+    let state = state?.scope == scope ? state : nil
     let remoteSearchResult = account.postbox.transaction { transaction -> (Int32, MessageIndex?, Api.InputPeer) in
         var lowerBound: MessageIndex?
         var peer: Peer?
@@ -675,7 +764,7 @@ func _internal_searchHashtagPosts(account: Account, hashtag: String, state: Sear
     return remoteSearchResult
     |> mapToSignal { result, additionalResult -> Signal<(SearchMessagesResult, SearchMessagesState), NoError> in
         return account.postbox.transaction { transaction -> (SearchMessagesResult, SearchMessagesState) in
-            let updatedState = SearchMessagesState(main: mergedState(transaction: transaction, seedConfiguration: account.postbox.seedConfiguration, accountPeerId: account.peerId, state: state?.main, result: result) ?? SearchMessagesPeerState(messages: [], readStates: [:], threadInfo: [:], totalCount: 0, completed: true, nextRate: nil), additional: nil)
+            let updatedState = SearchMessagesState(main: mergedState(transaction: transaction, seedConfiguration: account.postbox.seedConfiguration, accountPeerId: account.peerId, state: state?.main, result: result) ?? SearchMessagesPeerState(messages: [], readStates: [:], threadInfo: [:], totalCount: 0, completed: true, nextRate: nil), additional: nil, scope: scope)
             return (mergedResult(updatedState), updatedState)
         }
     }

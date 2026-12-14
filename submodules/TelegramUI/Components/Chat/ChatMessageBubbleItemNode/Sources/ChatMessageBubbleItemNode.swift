@@ -2226,6 +2226,14 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
         if bubbleStyle.isBubbleless && !isAd {
             needsShareButton = false
         }
+        if needsShareButton && !isAd && item.presentationData.ayuChatAppearance.hideShareButton {
+            let allowsComments = contentNodeMessagesAndClasses.contains(where: {
+                $0.1 == ChatMessageInstantVideoBubbleContentNode.self && !$0.3.isAttachment
+            })
+            if ayuIsMessageShareAction(chatLocation: item.chatLocation, subject: item.associatedData.subject, message: EngineMessage(item.message), accountPeerId: item.context.account.peerId, allowsComments: allowsComments) {
+                needsShareButton = false
+            }
+        }
 
         var tmpWidth: CGFloat
         if allowFullWidth {

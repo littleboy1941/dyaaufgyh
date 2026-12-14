@@ -515,6 +515,7 @@ public class ChatListItem: ListViewItem {
     let context: AccountContext
     public let chatListLocation: ChatListControllerLocation
     let filterData: ChatListItemFilterData?
+    public internal(set) var ayuMessageFilterPlaceholder: String?
     /// The title's, message's and date's colours animate as layer properties (`TextNodeTint`: each drawn white with its
     /// colour as its layer's tint, its emoji in an untinted twin); the avatar draws in `baseTheme`. The host sets the
     /// change's transition on the node (`pendingTintTransition`) before updating it. For a theme update that must not
@@ -607,10 +608,11 @@ public class ChatListItem: ListViewItem {
         }
     }
     
-    public init(presentationData: ChatListPresentationData, context: AccountContext, chatListLocation: ChatListControllerLocation, filterData: ChatListItemFilterData?, index: EngineChatList.Item.Index, content: ChatListItemContent, editing: Bool, hasActiveRevealControls: Bool, selected: Bool, header: ListViewItemHeader?, enabledContextActions: EnabledContextActions?, hiddenOffset: Bool, interaction: ChatListNodeInteraction, useCommunityViewLayout: Bool = false, hideCommunityAvatarBadge: Bool = false, displayHiddenPeerIcon: Bool = false, peerSelection: PeerSelection? = nil) {
+    public init(presentationData: ChatListPresentationData, context: AccountContext, chatListLocation: ChatListControllerLocation, filterData: ChatListItemFilterData?, index: EngineChatList.Item.Index, content: ChatListItemContent, editing: Bool, hasActiveRevealControls: Bool, selected: Bool, header: ListViewItemHeader?, enabledContextActions: EnabledContextActions?, hiddenOffset: Bool, interaction: ChatListNodeInteraction, useCommunityViewLayout: Bool = false, hideCommunityAvatarBadge: Bool = false, displayHiddenPeerIcon: Bool = false, peerSelection: PeerSelection? = nil, ayuMessageFilterPlaceholder: String? = nil) {
         self.presentationData = presentationData
         self.chatListLocation = chatListLocation
         self.filterData = filterData
+        self.ayuMessageFilterPlaceholder = ayuMessageFilterPlaceholder
         self.context = context
         self.index = index
         self.content = content
@@ -1800,6 +1802,9 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
     }
     
     private func lastMessageAccessibilityValue(item: ChatListItem) -> String? {
+        if let placeholder = item.ayuMessageFilterPlaceholder {
+            return placeholder
+        }
             switch item.content {
                 case .loading:
                     return nil
@@ -2074,7 +2079,9 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                     threadId = topicItem.id
                 }
             }
-            item.interaction.activateChatPreview?(item, threadId, strongSelf.contextContainer, gesture, nil)
+            // A location opens the chat menu without presenting a live preview.
+            let menuLocation = item.ayuMessageFilterPlaceholder == nil ? nil : strongSelf.contextContainer.view.convert(location, to: nil)
+            item.interaction.activateChatPreview?(item, threadId, strongSelf.contextContainer, gesture, menuLocation)
         }
         
         self.onDidLoad { [weak self] _  in
@@ -2946,6 +2953,13 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                         break
                     }
                     
+                    if let placeholder = item.ayuMessageFilterPlaceholder {
+                        messageText = placeholder
+                        messageEntities = []
+                        spoilers = nil
+                        customEmojiRanges = nil
+                        richTextPreview = nil
+                    }
                     contentData = .chat(itemPeer: itemPeer, threadInfo: threadInfo, peer: peer, hideAuthor: hideAuthor, messageText: messageText, messageEntities: messageEntities, spoilers: spoilers, customEmojiRanges: customEmojiRanges, richTextPreview: richTextPreview)
                     hideAuthor = initialHideAuthor
                 case let .group(groupPeers):
@@ -3278,7 +3292,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                         }
                         
                         var composedReplyString: NSMutableAttributedString?
-                        if let searchQuery = item.interaction.searchTextHighightState {
+                        if let searchQuery = item.interaction.searchTextHighightState, item.ayuMessageFilterPlaceholder == nil {
                             var quoteText: String?
                             for attribute in message.attributes {
                                 if let attribute = attribute as? ReplyMessageAttribute {
@@ -3389,7 +3403,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                             attributedText = mutableAttributedText
                         }
                         
-                        if !ignoreForwardedIcon {
+                        if !ignoreForwardedIcon && item.ayuMessageFilterPlaceholder == nil {
                             if case .savedMessagesChats = item.chatListLocation {
                             } else if let forwardInfo = message.forwardInfo, !forwardInfo.flags.contains(.isImported) && !message.id.peerId.isVerificationCodes {
                                 messageTypeIcon = .forward
@@ -3430,7 +3444,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                             }
                         }
                 
-                        var displayMediaPreviews = true
+                        var displayMediaPreviews = item.ayuMessageFilterPlaceholder == nil
                         if message._asMessage().containsSecretMedia {
                             displayMediaPreviews = false
                         } else if let _ = message.peers[message.id.peerId] as? TelegramSecretChat {
@@ -6068,7 +6082,9 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                                 guard let strongSelf, let item = strongSelf.item, let activateChatPreview = item.interaction.activateChatPreview else {
                                     return false
                                 }
-                                activateChatPreview(item, nil, strongSelf.contextContainer, nil, nil)
+                                let view = strongSelf.contextContainer.view
+                                let menuLocation = item.ayuMessageFilterPlaceholder == nil ? nil : view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+                                activateChatPreview(item, nil, strongSelf.contextContainer, nil, menuLocation)
                                 return true
                             }))
                         }

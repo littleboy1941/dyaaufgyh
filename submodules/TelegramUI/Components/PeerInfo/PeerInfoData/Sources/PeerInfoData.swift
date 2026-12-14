@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import Display
 import TelegramCore
 import SwiftSignalKit
 import AccountContext
@@ -410,8 +411,40 @@ private func peerInfoStatusWithHiddenCommunityPrefix(_ status: PeerInfoStatusDat
     return status
 }
 
+public struct AyuOwnProfileNameTint: Equatable {
+    let light: UIColor
+    let dark: UIColor
+
+    public func color(dark: Bool, against background: UIColor) -> UIColor {
+        let color = dark ? self.dark : self.light
+        let minimumContrast: CGFloat = 4.5
+        guard color.contrastRatio(with: background) < minimumContrast else {
+            return color
+        }
+        let blackContrast = UIColor.black.contrastRatio(with: background)
+        let whiteContrast = UIColor.white.contrastRatio(with: background)
+        let endpoint: UIColor = blackContrast > whiteContrast ? .black : .white
+        var lower: CGFloat = 0.0
+        var upper: CGFloat = 1.0
+        for _ in 0 ..< 8 {
+            let amount = (lower + upper) * 0.5
+            if color.mixedWith(endpoint, alpha: amount).contrastRatio(with: background) >= minimumContrast {
+                upper = amount
+            } else {
+                lower = amount
+            }
+        }
+        return color.mixedWith(endpoint, alpha: upper)
+    }
+}
+
 public final class PeerInfoScreenData {
     public let peer: EnginePeer?
+    public let ayuLocalProfileCoverColor: PeerNameColor?
+    public let ayuLocalProfileNameTint: AyuOwnProfileNameTint?
+    public let ayuLocalPremiumBadge: Bool
+    public let ayuCanRestoreDeviceTranslation: Bool
+    public let ayuProfileAppearancePeer: EnginePeer?
     public let chatPeer: EnginePeer?
     public let savedMessagesPeer: EnginePeer?
     public let cachedData: EngineCachedPeerData?
@@ -426,6 +459,14 @@ public final class PeerInfoScreenData {
     public let linkedMonoforumPeer: EnginePeer?
     public let linkedCommunityData: PeerInfoLinkedCommunityData?
     public let members: PeerInfoMembersData?
+    private let ayuHiddenPreviewMemberIds: Set<EnginePeer.Id>
+
+    public var displayedShortMembers: [PeerInfoMember]? {
+        guard case let .shortList(_, members)? = self.members else {
+            return nil
+        }
+        return members.filter { !self.ayuHiddenPreviewMemberIds.contains($0.id) }
+    }
     public let storyListContext: StoryListContext?
     public let storyArchiveListContext: StoryListContext?
     public let botPreviewStoryListContext: StoryListContext?
@@ -474,7 +515,7 @@ public final class PeerInfoScreenData {
             return self._isContact
         }
     }
-    
+
     public init(
         peer: EnginePeer?,
         chatPeer: EnginePeer?,
@@ -525,9 +566,29 @@ public final class PeerInfoScreenData {
         sharedMediaPeer: EnginePeer? = nil,
         walletBalance: Int64? = nil,
         agentSettingsContext: AgentSettingsContext? = nil,
-        agentState: AgentSettingsContext.State? = nil
+        agentState: AgentSettingsContext.State? = nil,
+        ayuLocalProfileCoverColor: PeerNameColor? = nil,
+        ayuLocalProfileNameTint: AyuOwnProfileNameTint? = nil,
+        ayuStatusEmoji: Int64? = nil,
+        ayuCoverEmoji: Int64? = nil,
+        ayuLocalPremiumBadge: Bool = false,
+        ayuCanRestoreDeviceTranslation: Bool = false,
+        ayuHiddenPreviewMemberIds: Set<EnginePeer.Id> = []
     ) {
         self.peer = peer
+        self.ayuLocalProfileCoverColor = ayuLocalProfileCoverColor
+        self.ayuLocalProfileNameTint = ayuLocalProfileNameTint
+        self.ayuLocalPremiumBadge = ayuLocalPremiumBadge
+        self.ayuCanRestoreDeviceTranslation = ayuCanRestoreDeviceTranslation
+        if case let .user(user) = peer, ayuLocalProfileCoverColor != nil || ayuStatusEmoji != nil || ayuCoverEmoji != nil {
+            var display = user
+            if let ayuLocalProfileCoverColor { display = display.withUpdatedProfileColor(ayuLocalProfileCoverColor) }
+            if let ayuStatusEmoji { display = display.withUpdatedEmojiStatus(PeerEmojiStatus(content: .emoji(fileId: ayuStatusEmoji), expirationDate: nil)) }
+            if let ayuCoverEmoji { display = display.withUpdatedProfileBackgroundEmojiId(ayuCoverEmoji) }
+            self.ayuProfileAppearancePeer = .user(display)
+        } else {
+            self.ayuProfileAppearancePeer = peer
+        }
         self.chatPeer = chatPeer
         self.savedMessagesPeer = savedMessagesPeer
         self.cachedData = cachedData
@@ -543,6 +604,7 @@ public final class PeerInfoScreenData {
         self.linkedMonoforumPeer = linkedMonoforumPeer
         self.linkedCommunityData = linkedCommunityData
         self.members = members
+        self.ayuHiddenPreviewMemberIds = ayuHiddenPreviewMemberIds
         self.storyListContext = storyListContext
         self.storyArchiveListContext = storyArchiveListContext
         self.botPreviewStoryListContext = botPreviewStoryListContext
@@ -1005,7 +1067,7 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
         combineLatest(notificationExceptions, notificationsAuthorizationStatus.get(), notificationsWarningSuppressed.get(), contactsPermissionWarning(context: context)),
         combineLatest(context.account.viewTracker.featuredStickerPacks(), archivedStickerPacks),
         hasPassport,
-        context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.appConfiguration)),
+        context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.appConfiguration), TelegramEngine.EngineData.Item.Configuration.Ayu()),
         context.engine.notices.getServerProvidedSuggestions(),
         context.engine.data.get(
             TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false),
@@ -1037,7 +1099,7 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
         })
         
         var enableQRLogin = false
-        let appConfiguration = accountPreferences?.get(AppConfiguration.self)
+        let appConfiguration = accountPreferences.0?.get(AppConfiguration.self)
         if let appConfiguration, let data = appConfiguration.data, let enableQR = data["qr_login_camera"] as? Bool, enableQR {
             enableQRLogin = true
         }
@@ -1120,7 +1182,8 @@ public func peerInfoScreenSettingsData(context: AccountContext, peerId: EnginePe
             savedMusicContext: nil,
             savedMusicState: nil,
             managedByBot: nil,
-            businessConnectedBot: businessConnectedBot
+            businessConnectedBot: businessConnectedBot,
+            ayuLocalPremiumBadge: accountPreferences.1.localPremium
         )
     }
 }
@@ -1216,6 +1279,33 @@ public func peerInfoScreenData(
                 groupsInCommon = GroupsInCommonContext(account: context.account, peerId: userPeerId, hintGroupInCommon: hintGroupInCommon)
             } else {
                 groupsInCommon = nil
+            }
+
+            let ayuLocalProfileColors: Signal<(cover: PeerNameColor?, name: AyuOwnProfileNameTint?, status: Int64?, pattern: Int64?, badge: Bool), NoError>
+            if isMyProfile, userPeerId == context.account.peerId {
+                ayuLocalProfileColors = combineLatest(
+                    context.engine.ayuOwnProfileSettings(),
+                    context.engine.accountData.observeAvailableColorOptions(scope: .replies),
+                    context.engine.accountData.observeAvailableColorOptions(scope: .profile)
+                )
+                |> map { appearance, replies, profiles -> (cover: PeerNameColor?, name: AyuOwnProfileNameTint?, status: Int64?, pattern: Int64?, badge: Bool) in
+                    let (settings, status, pattern) = appearance
+                    let cover = settings.ayuOwnProfileCoverColor(for: userPeerId).flatMap { color in
+                        profiles.options.contains(where: { $0.key == color.rawValue && !$0.value.light.background.colors.isEmpty }) ? color : nil
+                    }
+                    let name = settings.ayuOwnProfileNameColor(for: userPeerId).flatMap { color -> AyuOwnProfileNameTint? in
+                        let palette = PeerNameColors.with(availableReplyColors: replies.ayuSelectableProfileColors, availableProfileColors: profiles)
+                        guard let light = palette.colors[color.rawValue]?.main else {
+                            return nil
+                        }
+                        let dark = palette.darkColors[color.rawValue]?.main ?? light
+                        return AyuOwnProfileNameTint(light: light, dark: dark)
+                    }
+                    return (cover, name, status, pattern, settings.localPremium)
+                }
+                |> distinctUntilChanged(isEqual: { $0 == $1 })
+            } else {
+                ayuLocalProfileColors = .single((nil, nil, nil, nil, false))
             }
                         
             let premiumGiftOptions: Signal<[PremiumGiftCodeOption], NoError>
@@ -1751,8 +1841,23 @@ public func peerInfoScreenData(
                     linkedCommunityData = .single(nil)
                 }
                 
-                return combineLatest(linkedCommunityData, sharedMediaPeer)
-                |> map { linkedCommunityData, sharedMediaPeer -> PeerInfoScreenData in
+                let canRestoreDeviceTranslation: Signal<Bool, NoError>
+                if secretChatId == nil, userPeerId != context.account.peerId,
+                   let cachedUser = peerView.cachedData as? CachedUserData, cachedUser.flags.contains(.translationHidden) {
+                    canRestoreDeviceTranslation = combineLatest(
+                        context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu()),
+                        context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.translationSettings])
+                    )
+                    |> map { settings, sharedData in
+                        let translation = sharedData.entries[ApplicationSpecificSharedDataKeys.translationSettings]?.get(TranslationSettings.self) ?? .defaultSettings
+                        return settings.ayuDeviceTranslationAvailable && translation.translateChats
+                    }
+                    |> distinctUntilChanged
+                } else {
+                    canRestoreDeviceTranslation = .single(false)
+                }
+                return combineLatest(linkedCommunityData, sharedMediaPeer, ayuLocalProfileColors, canRestoreDeviceTranslation)
+                |> map { linkedCommunityData, sharedMediaPeer, ayuLocalProfileColors, canRestoreDeviceTranslation -> PeerInfoScreenData in
                     var effectiveStatus = status
                     if let linkedPeer = linkedCommunityData?.cachedData?.linkedPeers.first(where: { $0.peerId == userPeerId }), linkedPeer.visible == false, let status = effectiveStatus {
                         effectiveStatus = peerInfoStatusWithHiddenCommunityPrefix(status, strings: strings)
@@ -1808,7 +1913,13 @@ public func peerInfoScreenData(
                         sharedMediaPeer: sharedMediaPeer,
                         walletBalance: walletBalance,
                         agentSettingsContext: agentSettingsContext,
-                        agentState: agentState
+                        agentState: agentState,
+                        ayuLocalProfileCoverColor: ayuLocalProfileColors.cover,
+                        ayuLocalProfileNameTint: ayuLocalProfileColors.name,
+                        ayuStatusEmoji: ayuLocalProfileColors.status,
+                        ayuCoverEmoji: ayuLocalProfileColors.pattern,
+                        ayuLocalPremiumBadge: ayuLocalProfileColors.badge,
+                        ayuCanRestoreDeviceTranslation: canRestoreDeviceTranslation
                     )
                 }
             }
@@ -2199,20 +2310,41 @@ public func peerInfoScreenData(
             }
             |> distinctUntilChanged
             
-            let membersData: Signal<PeerInfoMembersData?, NoError>
+            typealias MembersPresentation = (data: PeerInfoMembersData?, hiddenPreviewMemberIds: Set<EnginePeer.Id>)
+            let membersPresentation: Signal<MembersPresentation, NoError>
             if case .peer = chatLocation {
                 let membersContext = PeerInfoMembersContext(context: context, peerId: groupId)
-                membersData = combineLatest(membersContext.state, context.account.viewTracker.peerView(groupId, updateData: false))
-                |> map { state, view -> PeerInfoMembersData? in
+                let hidesBlockedMembers = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.Ayu())
+                |> map { $0.hideMessagesFromBlockedUsers }
+                |> distinctUntilChanged
+                membersPresentation = combineLatest(membersContext.state, hidesBlockedMembers)
+                |> mapToSignal { state, hidesBlockedMembers -> Signal<MembersPresentation, NoError> in
                     if state.members.count > 5 {
-                        return .longList(membersContext)
-                    } else {
-                        return .shortList(membersContext: membersContext, members: state.members)
+                        return .single((.longList(membersContext), []))
+                    }
+                    let members = PeerInfoMembersData.shortList(membersContext: membersContext, members: state.members)
+                    guard hidesBlockedMembers else {
+                        return .single((members, []))
+                    }
+                    let candidates = state.members.map(\.id).filter {
+                        $0.namespace == Namespaces.Peer.CloudUser && $0 != context.account.peerId
+                    }
+                    guard !candidates.isEmpty else {
+                        return .single((members, []))
+                    }
+                    return context.engine.data.subscribe(EngineDataMap(candidates.map(TelegramEngine.EngineData.Item.Peer.IsBlocked.init(id:))))
+                    |> map { statuses in
+                        let hiddenIds = Set(statuses.compactMap { id, status in
+                            return status.knownValue == true ? id : nil
+                        })
+                        return (members, hiddenIds)
                     }
                 }
-                |> distinctUntilChanged
+                |> distinctUntilChanged(isEqual: { lhs, rhs in
+                    return lhs.data == rhs.data && lhs.hiddenPreviewMemberIds == rhs.hiddenPreviewMemberIds
+                })
             } else {
-                membersData = .single(nil)
+                membersPresentation = .single((nil, []))
             }
             
             let invitationsContextPromise = Promise<PeerExportedInvitationsContext?>(nil)
@@ -2318,7 +2450,7 @@ public func peerInfoScreenData(
                 peerInfoAvailableMediaPanes(context: context, peerId: groupId, chatLocation: chatLocation, isMyProfile: false, chatLocationContextHolder: chatLocationContextHolder, sharedMediaFromForumTopic: sharedMediaFromForumTopic),
                 context.engine.data.subscribe(TelegramEngine.EngineData.Item.NotificationSettings.Global()),
                 status,
-                membersData,
+                membersPresentation,
                 invitationsContextPromise.get(),
                 invitationsStatePromise.get(),
                 requestsContextPromise.get(),
@@ -2333,8 +2465,9 @@ public func peerInfoScreenData(
                 isPremiumRequiredForStoryPosting,
                 starsRevenueContextAndStateAndFirstWelcomeMessageText
             )
-            |> mapToSignal { peerView, availablePanes, globalNotificationSettings, status, membersData, currentInvitationsContext, invitations, currentRequestsContext, requests, hasStories, threadData, preferencesView, accountIsPremium, hasSavedMessages, hasSavedMessagesChats, hasSavedMessageTags, isPremiumRequiredForStoryPosting, starsRevenueContextAndStateAndFirstWelcomeMessageText -> Signal<PeerInfoScreenData, NoError> in
+            |> mapToSignal { peerView, availablePanes, globalNotificationSettings, status, membersPresentation, currentInvitationsContext, invitations, currentRequestsContext, requests, hasStories, threadData, preferencesView, accountIsPremium, hasSavedMessages, hasSavedMessagesChats, hasSavedMessageTags, isPremiumRequiredForStoryPosting, starsRevenueContextAndStateAndFirstWelcomeMessageText -> Signal<PeerInfoScreenData, NoError> in
                 let (starsRevenueContextAndState, firstWelcomeMessageText) = starsRevenueContextAndStateAndFirstWelcomeMessageText
+                let (membersData, hiddenPreviewMemberIds) = membersPresentation
 
                 if let group = peerViewMainPeer(peerView) as? TelegramGroup {
                     if group.hasPermission(.manageWelcomeMessages) {
@@ -2497,7 +2630,8 @@ public func peerInfoScreenData(
                         savedMusicContext: nil,
                         savedMusicState: nil,
                         managedByBot: nil,
-                        businessConnectedBot: nil
+                        businessConnectedBot: nil,
+                        ayuHiddenPreviewMemberIds: hiddenPreviewMemberIds
                     )
                 }
             }
@@ -2520,6 +2654,26 @@ public func peerInfoIsCopyProtected(data: PeerInfoScreenData, sharedMediaFromFor
         isCopyProtected = true
     }
     return isCopyProtected
+}
+
+public func peerInfoDeletedMessageArchivePeerId(data: PeerInfoScreenData?, accountPeerId: EnginePeer.Id, chatLocation: ChatLocation, sharedMediaFromForumTopic: (EnginePeer.Id, Int64)?) -> EnginePeer.Id? {
+    guard let data, let peer = data.peer,
+          case let .peer(peerId) = chatLocation, data.chatPeer?.id == peerId, peer.id == peerId,
+          peerId != accountPeerId, sharedMediaFromForumTopic == nil,
+          !peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: nil) else {
+        return nil
+    }
+
+    switch peer {
+    case let .user(user) where !user.isDeleted && user.restrictionInfo == nil && !peerId.isTelegramNotifications && !peerId.isRepliesOrVerificationCodes:
+        return peerId
+    case let .legacyGroup(group) where group.membership == .Member:
+        return peerId
+    case let .channel(channel) where channel.participationStatus == .member && channel.restrictionInfo == nil && !peer.isMonoForum:
+        return peerId
+    default:
+        return nil
+    }
 }
 
 public func canEditPeerInfo(context: AccountContext, peer: EnginePeer?, chatLocation: ChatLocation, threadData: MessageHistoryThreadData?) -> Bool {

@@ -444,6 +444,7 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
     private var promoView: PromoView?
     
     private var itemsDisposable: Disposable?
+    private var ayuLocalTags = false
     
     private var appliedScrollToTag: EngineMemoryBuffer?
     
@@ -472,13 +473,10 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
         
         self.scrollView.disablesInteractiveTransitionGestureRecognizer = true
         
-        let tagsAndFiles: Signal<([MessageReaction.Reaction: Int], [Int64: TelegramMediaFile]), NoError> = context.engine.data.subscribe(
-            TelegramEngine.EngineData.Item.Messages.SavedMessageTagStats(peerId: context.account.peerId, threadId: chatLocation.threadId)
-        )
-        |> distinctUntilChanged
-        |> mapToSignal { tags -> Signal<([MessageReaction.Reaction: Int], [Int64: TelegramMediaFile]), NoError> in
+        let tagsAndFiles = context.engine.ayuSavedReactionData(threadId: chatLocation.threadId)
+        |> mapToSignal { data -> Signal<(AyuSavedReactionData, [Int64: TelegramMediaFile]), NoError> in
             var customFileIds: [Int64] = []
-            for (reaction, _) in tags {
+            for (reaction, _) in data.counts {
                 switch reaction {
                 case .builtin:
                     break
@@ -491,25 +489,25 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
             
             return context.engine.stickers.resolveInlineStickers(fileIds: customFileIds)
             |> map { files in
-                return (tags, files)
+                return (data, files)
             }
         }
         
         var isFirstUpdate = true
         self.itemsDisposable = (combineLatest(
             context.availableReactions,
-            context.engine.stickers.savedMessageTagData(),
             tagsAndFiles
         )
-        |> deliverOnMainQueue).start(next: { [weak self] availableReactions, savedMessageTags, tagsAndFiles in
+        |> deliverOnMainQueue).start(next: { [weak self] availableReactions, tagsAndFiles in
             guard let self else {
                 return
             }
             self.items.removeAll()
             
-            let (tags, files) = tagsAndFiles
-            for (reaction, count) in tags {
-                let title = savedMessageTags?.tags.first(where: { $0.reaction == reaction })?.title
+            let (data, files) = tagsAndFiles
+            self.ayuLocalTags = data.isLocal
+            for (reaction, count) in data.counts {
+                let title = data.tags?.tags.first(where: { $0.reaction == reaction })?.title
                 
                 switch reaction {
                 case .builtin, .stars:
@@ -580,7 +578,7 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
         let hadItemViews = !self.itemViews.isEmpty
         var isFirst = true
         
-        if !params.interfaceState.isPremium {
+        if !params.interfaceState.isPremium && !self.ayuLocalTags {
             let promoView: PromoView
             var itemTransition = transition
             if let current = self.promoView {
@@ -636,6 +634,10 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
                         return
                     }
                     
+                    if self.ayuLocalTags {
+                        (self.interfaceInteraction?.chatController() as? ChatControllerImpl)?.ayuFilterSavedReaction(reaction, toggle: true)
+                        return
+                    }
                     if !params.interfaceState.isPremium {
                         if let chatController = self.interfaceInteraction?.chatController() {
                             (chatController as? ChatControllerImpl)?.presentTagPremiumPaywall()
@@ -666,11 +668,12 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
                         return
                     }
                     
-                    if !params.interfaceState.isPremium {
+                    if !params.interfaceState.isPremium && !self.ayuLocalTags {
                         (chatController as? ChatControllerImpl)?.presentTagPremiumPaywall()
                         return
                     }
                     
+                    let local = self.ayuLocalTags
                     var items: [ContextMenuItem] = []
                     
                     let presentationData = self.context.sharedContext.currentPresentationData.with({ $0 })
@@ -683,7 +686,7 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
                         }
                         
                         c?.dismiss(completion: { [weak self] in
-                            guard let self, let item = self.items.first(where: { $0.reaction == reaction }) else {
+                            guard let self, self.ayuLocalTags == local, let item = self.items.first(where: { $0.reaction == reaction }) else {
                                 return
                             }
                             self.openEditTagTitle(reaction: reaction, hasTitle: item.title != nil)
@@ -697,13 +700,13 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
                 self.scrollView.addSubview(itemView)
             }
                 
-            var isSelected = false
+            var isSelected = self.ayuLocalTags && params.interfaceState.search?.domain == .tag(item.reaction)
             if let historyFilter = params.interfaceState.historyFilter {
                 if historyFilter.customTag == ReactionsMessageAttribute.messageTag(reaction: item.reaction) {
                     isSelected = true
                 }
             }
-            let itemSize = itemView.update(item: item, isSelected: isSelected, isLocked: !params.interfaceState.isPremium, theme: params.interfaceState.theme, height: panelHeight, transition: .immediate)
+            let itemSize = itemView.update(item: item, isSelected: isSelected, isLocked: !params.interfaceState.isPremium && !self.ayuLocalTags, theme: params.interfaceState.theme, height: panelHeight, transition: .immediate)
             let itemFrame = CGRect(origin: CGPoint(x: contentSize.width, y: 0.0), size: itemSize)
             
             itemTransition.updatePosition(layer: itemView.layer, position: itemFrame.center)
@@ -745,7 +748,12 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
             self.scrollView.contentSize = contentSize
         }
         
-        let currentFilterTag = params.interfaceState.historyFilter?.customTag
+        let currentFilterTag: EngineMemoryBuffer?
+        if self.ayuLocalTags, case let .tag(reaction)? = params.interfaceState.search?.domain {
+            currentFilterTag = ReactionsMessageAttribute.messageTag(reaction: reaction)
+        } else {
+            currentFilterTag = params.interfaceState.historyFilter?.customTag
+        }
         if self.appliedScrollToTag != currentFilterTag {
             if let tag = currentFilterTag {
                 if let reaction = ReactionsMessageAttribute.reactionFromMessageTag(tag: tag), let itemView = self.itemViews[reaction] {
@@ -760,6 +768,18 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
     
     private func openEditTagTitle(reaction: MessageReaction.Reaction, hasTitle: Bool) {
         let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
+        let local = self.ayuLocalTags
+        if local {
+            guard let item = self.items.first(where: { $0.reaction == reaction }) else { return }
+            let optionTitle = hasTitle ? presentationData.strings.Chat_EditTagTitle_TitleEdit : presentationData.strings.Chat_EditTagTitle_TitleSet
+            let prompt = savedTagNameAlertController(context: self.context, updatedPresentationData: nil, text: optionTitle, subtext: presentationData.strings.Chat_EditTagTitle_Text, value: item.title ?? "", reaction: reaction, file: item.file, characterLimit: 12, apply: { [weak self] value in
+                guard let self, let value else { return }
+                let _ = self.context.engine.ayuRenameSavedReaction(reaction, title: value).startStandalone()
+            })
+            self.interfaceInteraction?.presentController(prompt, nil)
+            return
+        }
+        guard !local else { return }
         
         let optionTitle = hasTitle ? presentationData.strings.Chat_EditTagTitle_TitleEdit : presentationData.strings.Chat_EditTagTitle_TitleSet
         
@@ -793,7 +813,7 @@ final class ChatSearchTitleAccessoryPanelNode: ChatTitleAccessoryPanelNode, Chat
                     return
                 }
                 
-                if let value {
+                if let value, !self.ayuLocalTags {
                     let _ = self.context.engine.stickers.setSavedMessageTagTitle(reaction: reaction, title: value.isEmpty ? nil : value).start()
                 }
             })

@@ -433,6 +433,9 @@ private func sendUploadedMessageContent(
             var suggestedPost: Api.SuggestedPost?
             
             var flags: Int32 = 0
+            if ayuStandaloneSendsSilently(transaction: transaction, peerId: peerId, accountPeerId: accountPeerId, attributes: attributes) {
+                flags |= 1 << 5
+            }
 
             for attribute in attributes {
                 if let replyAttribute = attribute as? ReplyMessageAttribute {
@@ -459,7 +462,7 @@ private func sendUploadedMessageContent(
                             associatedPeers[peer.id] = peer
                         }
                     }
-                    messageEntities = apiTextAttributeEntities(attribute, associatedPeers: associatedPeers)
+                    messageEntities = ayuApiTextAttributeEntities(attribute, transaction: transaction, accountPeerId: accountPeerId, peerId: peerId, text: text, associatedPeers: associatedPeers)
                 } else if let attribute = attribute as? OutgoingContentInfoMessageAttribute {
                     if attribute.flags.contains(.disableLinkPreviews) {
                         flags |= Int32(1 << 1)
@@ -673,7 +676,16 @@ private func sendUploadedMessageContent(
                 case let .result(result):
                     stateManager.subtractPaidMessageStars(attributes: attributes)
                     stateManager.addUpdates(result)
-                    return .complete()
+                    guard scheduleTime == nil, ghostStandaloneSendWasImmediate(result),
+                          ghostCanReadAfterStandaloneSend(content.content),
+                          ayuGhostCanReadAfterInteraction(attributes: attributes, media: media) else {
+                        return .complete()
+                    }
+                    return postbox.transaction { transaction -> Void in
+                        ayuGhostReadAfterInteraction(transaction: transaction, stateManager: stateManager, peerId: peerId, threadId: threadId)
+                    }
+                    |> castError(MTRpcError.self)
+                    |> ignoreValues
                 }
             }
             |> mapError { error -> StandaloneSendMessagesError in
@@ -729,6 +741,10 @@ private func sendUploadedGroupedMessageContent(
 
         var flags: Int32 = 0
         flags |= (1 << 7)
+        if contents.allSatisfy({ ayuCanApplySilentSendDefault(to: $0.attributes) }),
+           ayuStandaloneSendsSilently(transaction: transaction, peerId: peerId, accountPeerId: accountPeerId, attributes: firstAttributes) {
+            flags |= 1 << 5
+        }
 
         for attribute in firstAttributes {
             if let replyAttribute = attribute as? ReplyMessageAttribute {
@@ -770,7 +786,7 @@ private func sendUploadedGroupedMessageContent(
                             associatedPeers[peer.id] = peer
                         }
                     }
-                    messageEntities = apiTextAttributeEntities(attribute, associatedPeers: associatedPeers)
+                    messageEntities = ayuApiTextAttributeEntities(attribute, transaction: transaction, accountPeerId: accountPeerId, peerId: peerId, text: text, associatedPeers: associatedPeers)
                 }
             }
             if uniqueId == 0 {
@@ -826,7 +842,16 @@ private func sendUploadedGroupedMessageContent(
                 stateManager.subtractPaidMessageStars(attributes: content.attributes)
             }
             stateManager.addUpdates(result)
-            return .complete()
+            guard scheduleTime == nil, ghostStandaloneSendWasImmediate(result),
+                  contents.allSatisfy({ ghostCanReadAfterStandaloneSend($0.content.content)
+                      && ayuGhostCanReadAfterInteraction(attributes: $0.attributes, media: []) }) else {
+                return .complete()
+            }
+            return postbox.transaction { transaction -> Void in
+                ayuGhostReadAfterInteraction(transaction: transaction, stateManager: stateManager, peerId: peerId, threadId: threadId)
+            }
+            |> castError(MTRpcError.self)
+            |> ignoreValues
         }
         |> mapError { error -> StandaloneSendMessagesError in
             if let failureReason = sendMessageReasonForError(error.errorDescription) {
@@ -905,6 +930,9 @@ private func sendMessageContent(account: Account, peerId: PeerId, attributes: [M
             
             var flags: Int32 = 0
             flags |= (1 << 7)
+            if ayuStandaloneSendsSilently(transaction: transaction, peerId: peerId, accountPeerId: account.peerId, attributes: attributes) {
+                flags |= 1 << 5
+            }
             
             for attribute in attributes {
                 if let replyAttribute = attribute as? ReplyMessageAttribute {
@@ -916,10 +944,18 @@ private func sendMessageContent(account: Account, peerId: PeerId, attributes: [M
                 } else if let _ = attribute as? ForwardSourceInfoAttribute {
                     //forwardSourceInfoAttribute = attribute
                 } else if let attribute = attribute as? TextEntitiesMessageAttribute {
-                    messageEntities = apiTextAttributeEntities(attribute, associatedPeers: SimpleDictionary())
+                    let text: String
+                    switch content {
+                    case let .text(value), let .media(_, value): text = value
+                    }
+                    messageEntities = ayuApiTextAttributeEntities(attribute, transaction: transaction, accountPeerId: account.peerId, peerId: peerId, text: text, associatedPeers: SimpleDictionary())
                 } else if let attribute = attribute as? OutgoingContentInfoMessageAttribute {
                     if attribute.flags.contains(.disableLinkPreviews) {
                         flags |= Int32(1 << 1)
+                    }
+                } else if let attribute = attribute as? NotificationInfoMessageAttribute {
+                    if attribute.flags.contains(.muted) {
+                        flags |= 1 << 5
                     }
                 } else if let attribute = attribute as? OutgoingScheduleInfoMessageAttribute {
                     flags |= Int32(1 << 10)
@@ -1007,7 +1043,22 @@ private func sendMessageContent(account: Account, peerId: PeerId, attributes: [M
             return sendMessageRequest
             |> mapToSignal { result -> Signal<Void, StandaloneSendMessageError> in
                 account.stateManager.subtractPaidMessageStars(attributes: attributes)
-                return .complete()
+                let canRead: Bool
+                switch content {
+                case .text:
+                    canRead = true
+                case let .media(media, _):
+                    canRead = ghostCanReadAfterStandaloneSend(media)
+                }
+                guard scheduleTime == nil, canRead, ghostStandaloneSendWasImmediate(result),
+                      ayuGhostCanReadAfterInteraction(attributes: attributes, media: []) else {
+                    return .complete()
+                }
+                return account.postbox.transaction { transaction -> Void in
+                    ayuGhostReadAfterInteraction(transaction: transaction, stateManager: account.stateManager, peerId: peerId, threadId: threadId.map(Int64.init))
+                }
+                |> castError(StandaloneSendMessageError.self)
+                |> mapToSignal { _ -> Signal<Void, StandaloneSendMessageError> in .complete() }
             }
         } else {
             // No such peer in the store, or one that cannot be addressed.
@@ -1016,6 +1067,44 @@ private func sendMessageContent(account: Account, peerId: PeerId, attributes: [M
     }
     |> castError(StandaloneSendMessageError.self)
     |> switchToLatest
+}
+
+private func ghostCanReadAfterStandaloneSend(_ content: PendingMessageUploadedContent) -> Bool {
+    switch content {
+    case .messageScreenshot, .secretMedia:
+        return false
+    case let .media(media, _):
+        return ghostCanReadAfterStandaloneSend(media)
+    default:
+        return true
+    }
+}
+
+private func ghostCanReadAfterStandaloneSend(_ media: Api.InputMedia) -> Bool {
+    switch media {
+    case .inputMediaGeoLive: return false
+    case let .inputMediaPhoto(data): return data.ttlSeconds == nil
+    case let .inputMediaDocument(data): return data.ttlSeconds == nil
+    case let .inputMediaPhotoExternal(data): return data.ttlSeconds == nil
+    case let .inputMediaDocumentExternal(data): return data.ttlSeconds == nil
+    case let .inputMediaUploadedPhoto(data): return data.ttlSeconds == nil
+    case let .inputMediaUploadedDocument(data): return data.ttlSeconds == nil
+    default: return true
+    }
+}
+
+private func ghostStandaloneSendWasImmediate(_ result: Api.Updates) -> Bool {
+    return !result.allUpdates.contains(where: {
+        if case .updateNewScheduledMessage = $0 {
+            return true
+        }
+        return false
+    }) && !result.messages.contains(where: {
+        if case let .message(data) = $0 {
+            return (data.flags2 & (1 << 4)) != 0
+        }
+        return false
+    })
 }
 
 private enum UploadMediaEvent {

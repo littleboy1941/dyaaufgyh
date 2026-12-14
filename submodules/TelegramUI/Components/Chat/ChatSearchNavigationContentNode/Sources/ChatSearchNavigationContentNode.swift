@@ -19,7 +19,7 @@ public final class ChatSearchNavigationContentNode: NavigationBarContentNode {
     private let context: AccountContext
     private var theme: PresentationTheme
     private var preferClearGlass: Bool
-    private let strings: PresentationStrings
+    private var strings: PresentationStrings
     private let chatLocation: ChatLocation
     
     private let backgroundContainer: GlassBackgroundContainerView
@@ -28,6 +28,11 @@ public final class ChatSearchNavigationContentNode: NavigationBarContentNode {
     private var activityIndicator: ActivityIndicator?
     private let searchBar: SearchBarNode
     private let close: (background: GlassBackgroundView, icon: UIImageView)
+    private let mediaFilterButton: UIButton?
+    private let updateMediaFilter: ((EngineMessage.Tags?) -> Void)?
+    private let searchDeletedArchive: (() -> Void)?
+    private var hasArchiveMenuAction = false
+    private var selectedMediaFilter: EngineMessage.Tags?
     
     private let interaction: ChatPanelInterfaceInteraction
     
@@ -36,13 +41,23 @@ public final class ChatSearchNavigationContentNode: NavigationBarContentNode {
     
     private var params: (size: CGSize, leftInset: CGFloat, rightInset: CGFloat)?
     
-    public init(context: AccountContext, theme: PresentationTheme, strings: PresentationStrings, chatLocation: ChatLocation, interaction: ChatPanelInterfaceInteraction, presentationInterfaceState: ChatPresentationInterfaceState) {
+    public init(context: AccountContext, theme: PresentationTheme, strings: PresentationStrings, chatLocation: ChatLocation, interaction: ChatPanelInterfaceInteraction, presentationInterfaceState: ChatPresentationInterfaceState, updateMediaFilter: ((EngineMessage.Tags?) -> Void)? = nil, searchDeletedArchive: (() -> Void)? = nil) {
         self.context = context
         self.theme = theme
         self.preferClearGlass = presentationInterfaceState.preferredGlassType == .clear
         self.strings = strings
         self.chatLocation = chatLocation
         self.interaction = interaction
+        self.updateMediaFilter = updateMediaFilter
+        self.searchDeletedArchive = searchDeletedArchive
+        if updateMediaFilter != nil {
+            let button = UIButton(type: .system)
+            button.showsMenuAsPrimaryAction = true
+            button.accessibilityLabel = "Тип сообщения"
+            self.mediaFilterButton = button
+        } else {
+            self.mediaFilterButton = nil
+        }
         
         self.backgroundContainer = GlassBackgroundContainerView()
         self.backgroundView = GlassBackgroundView()
@@ -92,6 +107,9 @@ public final class ChatSearchNavigationContentNode: NavigationBarContentNode {
         
         self.view.addSubview(self.backgroundContainer)
         self.backgroundView.contentView.addSubview(self.searchBar.view)
+        if let mediaFilterButton = self.mediaFilterButton {
+            self.backgroundView.contentView.addSubview(mediaFilterButton)
+        }
         
         self.backgroundContainer.contentView.addSubview(self.close.background)
         self.close.background.contentView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.onCloseTapGesture(_:))))
@@ -197,9 +215,13 @@ public final class ChatSearchNavigationContentNode: NavigationBarContentNode {
         }
         self.iconView.isHidden = self.hasActivity
         
-        let searchBarFrame = CGRect(origin: CGPoint(x: 36.0, y: 0.0), size: CGSize(width: backgroundFrame.width - 36.0 - 4.0, height: 44.0))
+        let mediaFilterButtonWidth: CGFloat = self.mediaFilterButton?.isHidden == false ? 44.0 : 0.0
+        let searchBarFrame = CGRect(origin: CGPoint(x: 36.0, y: 0.0), size: CGSize(width: max(0.0, backgroundFrame.width - 36.0 - 4.0 - mediaFilterButtonWidth), height: 44.0))
         transition.setFrame(view: self.searchBar.view, frame: searchBarFrame)
         self.searchBar.updateLayout(boundingSize: searchBarFrame.size, leftInset: 0.0, rightInset: 0.0, transition: transition.containedViewLayoutTransition)
+        if let mediaFilterButton = self.mediaFilterButton {
+            transition.setFrame(view: mediaFilterButton, frame: CGRect(x: backgroundFrame.width - mediaFilterButtonWidth, y: 0.0, width: mediaFilterButtonWidth, height: backgroundFrame.height))
+        }
         
         if self.close.icon.image == nil {
             self.close.icon.image = generateImage(CGSize(width: 40.0, height: 40.0), contextGenerator: { size, context in
@@ -238,7 +260,65 @@ public final class ChatSearchNavigationContentNode: NavigationBarContentNode {
     }
     
     public func update(presentationInterfaceState: ChatPresentationInterfaceState) {
+        var updateLayout = false
+        let stringsChanged = self.strings !== presentationInterfaceState.strings
+        self.strings = presentationInterfaceState.strings
         if let search = presentationInterfaceState.search {
+            if let mediaFilterButton = self.mediaFilterButton, let updateMediaFilter = self.updateMediaFilter {
+                let hideMediaFilter: Bool
+                if case .tag = search.domain {
+                    hideMediaFilter = true
+                } else {
+                    hideMediaFilter = presentationInterfaceState.hasSearchTags
+                }
+                if mediaFilterButton.isHidden != hideMediaFilter {
+                    mediaFilterButton.isHidden = hideMediaFilter
+                    updateLayout = true
+                }
+                let canSearchArchive: Bool
+                switch (presentationInterfaceState.subject, search.domain) {
+                case (nil, .everything), (.message?, .everything):
+                    canSearchArchive = self.searchDeletedArchive != nil && search.mediaFilter == nil
+                        && presentationInterfaceState.historyFilter == nil && !hideMediaFilter
+                        && !presentationInterfaceState.isNotAccessible && !presentationInterfaceState.copyProtectionEnabled
+                        && !presentationInterfaceState.myCopyProtectionEnabled
+                default:
+                    canSearchArchive = false
+                }
+                if mediaFilterButton.menu == nil || stringsChanged || self.selectedMediaFilter != search.mediaFilter || self.hasArchiveMenuAction != canSearchArchive {
+                    let strings = presentationInterfaceState.strings
+                    // Each option corresponds to one messages.search filter
+                    // and to the same tag on locally archived attachments.
+                    let choices: [(EngineMessage.Tags?, String)] = [
+                        (nil, "Все типы"),
+                        (.photoOrVideo, strings.ChatList_Search_FilterMedia),
+                        (.photo, strings.AutoDownloadSettings_PhotosTitle),
+                        (.video, strings.AutoDownloadSettings_VideosTitle),
+                        (.gif, strings.PeerInfo_PaneGifs),
+                        (.file, strings.ChatList_Search_FilterFiles),
+                        (.webPage, strings.ChatList_Search_FilterLinks),
+                        (.music, strings.ChatList_Search_FilterMusic),
+                        (.voiceOrInstantVideo, strings.ChatList_Search_FilterVoice + " / " + strings.AutoDownloadSettings_VideoMessagesTitle),
+                        (.voice, strings.AutoDownloadSettings_VoiceMessagesTitle),
+                        (.roundVideo, strings.AutoDownloadSettings_VideoMessagesTitle)
+                    ]
+                    self.selectedMediaFilter = search.mediaFilter
+                    self.hasArchiveMenuAction = canSearchArchive
+                    var actions: [UIMenuElement] = choices.map { tags, title in
+                        UIAction(title: title, state: tags == search.mediaFilter ? .on : .off, handler: { _ in updateMediaFilter(tags) })
+                    }
+                    if canSearchArchive, let searchDeletedArchive = self.searchDeletedArchive {
+                        actions.append(UIMenu(options: .displayInline, children: [
+                            UIAction(title: "Искать в архиве удалённых", image: UIImage(systemName: "archivebox"), handler: { _ in searchDeletedArchive() })
+                        ]))
+                    }
+                    mediaFilterButton.menu = UIMenu(children: actions)
+                    mediaFilterButton.accessibilityLabel = canSearchArchive ? "Фильтры поиска" : "Тип сообщения"
+                    mediaFilterButton.accessibilityValue = choices.first(where: { $0.0 == search.mediaFilter })?.1
+                    mediaFilterButton.setImage(UIImage(systemName: search.mediaFilter == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill"), for: .normal)
+                }
+                mediaFilterButton.tintColor = search.mediaFilter == nil ? presentationInterfaceState.theme.chat.inputPanel.inputControlColor : presentationInterfaceState.theme.chat.inputPanel.panelControlAccentColor
+            }
             self.searchBar.updateThemeAndStrings(
                 theme: SearchBarNodeTheme(
                     background: .clear,
@@ -295,9 +375,10 @@ public final class ChatSearchNavigationContentNode: NavigationBarContentNode {
         if presentationInterfaceState.theme != self.theme || (presentationInterfaceState.preferredGlassType == .clear) != self.preferClearGlass {
             self.theme = presentationInterfaceState.theme
             self.preferClearGlass = presentationInterfaceState.preferredGlassType == .clear
-            if let params = self.params {
-                let _ = self.updateLayout(size: params.size, leftInset: params.leftInset, rightInset: params.rightInset, transition: .immediate)
-            }
+            updateLayout = true
+        }
+        if updateLayout, let params = self.params {
+            let _ = self.updateLayout(size: params.size, leftInset: params.leftInset, rightInset: params.rightInset, transition: .immediate)
         }
     }
 }

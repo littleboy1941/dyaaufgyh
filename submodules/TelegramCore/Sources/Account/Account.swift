@@ -1409,7 +1409,16 @@ public class Account {
         
         self.contactSyncManager = ContactSyncManager(postbox: postbox, network: network, accountPeerId: peerId, stateManager: self.stateManager)
         self.localInputActivityManager = PeerInputActivityManager()
-        self.accountPresenceManager = AccountPresenceManager(shouldKeepOnlinePresence: self.shouldKeepOnlinePresence.get(), network: network)
+        let ayuPresenceSettings = ayuManagedGhostSettings(accountManager: accountManager, postbox: postbox)
+        let presencePolicy = combineLatest(self.shouldKeepOnlinePresence.get(), ayuPresenceSettings)
+        |> map { shouldKeepOnline, settings in
+            return AccountPresencePolicy(
+                keepOnline: shouldKeepOnline && !settings.ghostSuppressesOnline,
+                returnOfflineAfterSend: settings.ghostReturnsOfflineAfterSend
+            )
+        }
+        let accountPresenceManager = AccountPresenceManager(policy: presencePolicy, network: network)
+        self.accountPresenceManager = accountPresenceManager
         #if os(iOS)
         // iOS only for now: the Rust engine is the macOS default, and its online keepalive cadence
         // (pings every 1-2 s while the account is in front) has not been measured there.
@@ -1426,7 +1435,9 @@ public class Account {
         )
         
         self.messageMediaPreuploadManager = MessageMediaPreuploadManager()
-        self.pendingMessageManager = PendingMessageManager(network: network, postbox: postbox, accountPeerId: peerId, auxiliaryMethods: auxiliaryMethods, stateManager: self.stateManager, localInputActivityManager: self.localInputActivityManager, messageMediaPreuploadManager: self.messageMediaPreuploadManager, revalidationContext: self.mediaReferenceRevalidationContext)
+        self.pendingMessageManager = PendingMessageManager(network: network, postbox: postbox, accountPeerId: peerId, auxiliaryMethods: auxiliaryMethods, stateManager: self.stateManager, localInputActivityManager: self.localInputActivityManager, messageMediaPreuploadManager: self.messageMediaPreuploadManager, revalidationContext: self.mediaReferenceRevalidationContext, acknowledgedCloudSend: { [weak accountPresenceManager] in
+            accountPresenceManager?.acknowledgedCloudSend()
+        })
         let _ = _internal_failStaleEphemeralOutgoingMessages(postbox: postbox).start()
         if !supplementary {
             self.pendingStoryManager = PendingStoryManager(postbox: postbox, network: network, accountPeerId: peerId, stateManager: self.stateManager, messageMediaPreuploadManager: self.messageMediaPreuploadManager, revalidationContext: self.mediaReferenceRevalidationContext, auxiliaryMethods: self.auxiliaryMethods)
@@ -1567,6 +1578,15 @@ public class Account {
         self.managedOperationsDisposable.add(managedAutoremoveMessageOperations(network: self.network, postbox: self.postbox, isRemove: true).start())
         self.managedOperationsDisposable.add(managedAutoremoveMessageOperations(network: self.network, postbox: self.postbox, isRemove: false).start())
         self.managedOperationsDisposable.add(managedAutoexpireStoryOperations(network: self.network, postbox: self.postbox).start())
+        if !supplementary {
+            self.managedOperationsDisposable.add(managedAyuArchiveDownloads(
+                postbox: self.postbox, accountPeerId: self.peerId,
+                incoming: self.stateManager.ayuIncomingArchiveIds, networkType: self.networkType,
+                foreground: self.applicationInForeground.get(),
+                currentNetwork: { [weak self] in self?.immediateNetworkType ?? .none },
+                currentTime: { [weak self] in self?.network.globalTime ?? 0 }
+            ).start())
+        }
         self.managedOperationsDisposable.add(managedPeerTimestampAttributeOperations(network: self.network, postbox: self.postbox).start())
         self.managedOperationsDisposable.add(managedPendingWalletTransferMessages(postbox: self.postbox).start())
         self.managedOperationsDisposable.add(managedSynchronizeViewStoriesOperations(postbox: self.postbox, network: self.network, stateManager: self.stateManager, mainApp: !supplementary).start())
